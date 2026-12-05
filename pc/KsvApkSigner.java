@@ -67,14 +67,33 @@ public final class KsvApkSigner {
         int minSdk = 24;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
+            if (a.equals("--help") || a.equals("-h")) {
+                System.err.println("用法: --in <apk> --out <apk> [--cert <pem>] "
+                        + "(--key <pk8> | --agent host:port [--agent-key ref]) [--min-sdk N]");
+                System.exit(0);
+            }
             String v = (i + 1 < args.length) ? args[++i] : null;
+            if (v == null) {
+                System.err.println("参数 " + a + " 缺少值");
+                System.exit(2);
+            }
             if (a.equals("--in")) in = v;
             else if (a.equals("--out")) out = v;
             else if (a.equals("--cert")) certPath = v;
             else if (a.equals("--key")) keyPath = v;
             else if (a.equals("--agent")) agent = v;
             else if (a.equals("--agent-key")) keyRef = v;
-            else if (a.equals("--min-sdk")) minSdk = Integer.parseInt(v);
+            else if (a.equals("--min-sdk")) {
+                try {
+                    minSdk = Integer.parseInt(v);
+                } catch (NumberFormatException e) {
+                    System.err.println("--min-sdk 需要整数: " + v);
+                    System.exit(2);
+                }
+            } else {
+                System.err.println("未知参数: " + a);
+                System.exit(2);
+            }
         }
         if (minSdk < 24) {
             throw new IllegalStateException("minSdk " + minSdk + " < 24：这些设备只认 v1 签名，本工具明确不做 v1");
@@ -347,6 +366,8 @@ public final class KsvApkSigner {
                 return base + "\n提示：手机没响应，查网络和 App 是否被系统冻结";
             case KsvProto.EALG:
                 return base + "\n提示：只支持 RSA 与 EC 证书";
+            case KsvProto.EVERIFY:
+                return base + "\n提示：服务器身份没通过校验（session-bind 签名或 hostkey 对不上），已拒绝签名";
             default:
                 return base;
         }

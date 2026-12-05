@@ -60,6 +60,8 @@ public final class KsvProto {
     public static final int ETOOBIG = 0x08;
     public static final int EPEER = 0x09;
     public static final int EVERSION = 0x0A;
+    /** 请求未通过校验（如 SSH 服务器身份对不上），拒绝执行但不是内部错误 */
+    public static final int EVERIFY = 0x0B;
 
     // ---- tag
     public static final int TAG_ALG = 0x01;
@@ -226,6 +228,7 @@ public final class KsvProto {
             case ETOOBIG: return "ETOOBIG";
             case EPEER: return "EPEER";
             case EVERSION: return "EVERSION";
+            case EVERIFY: return "EVERIFY";
             default: return "E?" + s;
         }
     }

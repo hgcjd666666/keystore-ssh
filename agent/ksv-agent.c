@@ -87,6 +87,7 @@
 #define KSV_ETOOBIG      0x08
 #define KSV_EPEER        0x09
 #define KSV_EVERSION     0x0A
+#define KSV_EVERIFY      0x0B
 
 #define KSV_TAG_ALG        0x01
 #define KSV_TAG_KEY        0x02
@@ -601,9 +602,13 @@ static int ksv_recv_app_frame(int lfd, int timeout_ms, ksv_frame_t *f, buf_t *pl
 
     struct ucred cr;
     socklen_t cl = sizeof cr;
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) != 0) {
+        klog("拿不到回传 socket 的对端凭据，丢弃");
+        close(cfd);
+        return -1;
+    }
     uid_t want = app_uid();
-    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
-        want != (uid_t) -1 && cr.uid != want) {
+    if (want != (uid_t) -1 && cr.uid != want) {
         klog("回传 socket 对端 uid=%d，期望 %d，丢弃", (int) cr.uid, (int) want);
         close(cfd);
         return -1;
@@ -670,7 +675,13 @@ static int ksv_call_app(unsigned char opcode, unsigned rid, const buf_t *req,
         execv(AM_PATH, argv);
         _exit(127);
     }
-    if (pid > 0) waitpid(pid, NULL, 0);
+    if (pid < 0) {
+        klog("fork 失败: %s", strerror(errno));
+        free(b64);
+        close(lfd);
+        return -1;
+    }
+    waitpid(pid, NULL, 0);
     free(b64);
 
     int rc = ksv_recv_app_frame(lfd, SIGN_TIMEOUT_MS, f, pl);
@@ -864,6 +875,10 @@ static void ksv_do_sign(int fd, const ksv_frame_t *f, const buf_t *pl, const cha
 
 /** CERT：取公钥证书链，不碰私钥、不弹指纹 */
 static void ksv_do_cert(int fd, const ksv_frame_t *f, const buf_t *pl, const char *peer_ip) {
+    if (f->status != KSV_OK) {
+        ksv_reply_err(fd, f->request_id, KSV_EBADREQ, "请求帧 status 必须为 0");
+        return;
+    }
     char keyref[160] = {0};
     if (!tlv_copy_str(pl, KSV_TAG_KEY, keyref, sizeof keyref)) {
         ksv_reply_err(fd, f->request_id, KSV_EBADREQ, "缺少 key");

@@ -181,8 +181,8 @@ class SignActivity : Activity() {
         AgentLog.add("Sign", "data_hostkey_match=" + dataMatches)
 
         if (!hostVerified || !dataMatches) {
-            // fail closed：确认不了服务器身份就不签
-            fail(KsvFrame.EINTERNAL, getString(R.string.sign_refused_server))
+            // fail closed：确认不了服务器身份就不签。这是"拒绝执行"，不是内部错误
+            fail(KsvFrame.EVERIFY, getString(R.string.sign_refused_server))
             return
         }
 

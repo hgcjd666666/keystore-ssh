@@ -172,10 +172,16 @@ fun App(activity: Activity) {
             try {
                 val parsed = withContext(Dispatchers.IO) {
                     val seed = OpenSshKey.parseEd25519Seed(pem)
-                    java.util.Arrays.fill(seed, 0)
-                    val blob = OpenSshKey.parsePublicBlob(pem)
-                    val c = OpenSshKey.parseComment(pem).ifEmpty { "imported" }
-                    Triple(blob, c, "ssh-ed25519 ${KeyVault.b64(blob)} $c")
+                    try {
+                        val blob = OpenSshKey.parsePublicBlob(pem)
+                        if (!OpenSshKey.verifySeedMatchesBlob(seed, blob)) {
+                            throw IllegalArgumentException("私钥与公钥段不匹配")
+                        }
+                        val c = OpenSshKey.parseComment(pem).ifEmpty { "imported" }
+                        Triple(blob, c, "ssh-ed25519 ${KeyVault.b64(blob)} $c")
+                    } finally {
+                        java.util.Arrays.fill(seed, 0)
+                    }
                 }
                 val (blob, comment, pubLine) = parsed
                 val exists = withContext(Dispatchers.IO) { KeyVault.findByBlob(ctx, blob) != null }
@@ -210,9 +216,14 @@ fun App(activity: Activity) {
                     if (!ApkKey.verify(chain[0].publicKey, algCheck, probe, ApkKey.sign(key, algCheck, probe))) {
                         throw IllegalArgumentException("私钥与证书不匹配")
                     }
-                    val pem = "-----BEGIN PRIVATE KEY-----\n" +
-                        java.util.Base64.getEncoder().encodeToString(key.encoded) +
-                        "\n-----END PRIVATE KEY-----\n"
+                    val der = key.encoded ?: throw IllegalArgumentException("私钥不支持 PKCS#8 编码")
+                    val pem = try {
+                        "-----BEGIN PRIVATE KEY-----\n" +
+                            java.util.Base64.getEncoder().encodeToString(der) +
+                            "\n-----END PRIVATE KEY-----\n"
+                    } finally {
+                        java.util.Arrays.fill(der, 0)
+                    }
                     Triple(pem, ApkKey.subjectOf(chain[0]), Pair(ApkKey.sigAlgFor(key), chain))
                 }
                 val keyPem = info.first
@@ -655,17 +666,23 @@ private suspend fun saveKey(
             } ?: return false
         }
         withContext(Dispatchers.IO) {
-            val sealed = KeyVault.seal(cipher, pem.toByteArray(Charsets.UTF_8))
-            val entry = KeyVault.Entry()
-            entry.type = KeyVault.TYPE_SSH
-            entry.label = comment
-            entry.sigAlg = "ssh-ed25519"
-            entry.pubLine = pubLine
-            entry.pubBlobB64 = KeyVault.b64(pubBlob)
-            entry.sealed = sealed
-            entry.kek = KeyVault.KEK_CURRENT
-            KeyVault.addEntry(activity, entry)
-            AgentLog.add("UI", "已加密保存 $comment (${sealed.totalBytes()}B)")
+            // 明文私钥的临时副本用完必须清零（String 本身清不掉，byte[] 可以）
+            val plain = pem.toByteArray(Charsets.UTF_8)
+            try {
+                val sealed = KeyVault.seal(cipher, plain)
+                val entry = KeyVault.Entry()
+                entry.type = KeyVault.TYPE_SSH
+                entry.label = comment
+                entry.sigAlg = "ssh-ed25519"
+                entry.pubLine = pubLine
+                entry.pubBlobB64 = KeyVault.b64(pubBlob)
+                entry.sealed = sealed
+                entry.kek = KeyVault.KEK_CURRENT
+                KeyVault.addEntry(activity, entry)
+                AgentLog.add("UI", "已加密保存 $comment (${sealed.totalBytes()}B)")
+            } finally {
+                java.util.Arrays.fill(plain, 0)
+            }
         }
         true
     } catch (t: Throwable) {
@@ -694,16 +711,21 @@ private suspend fun saveApkKey(
             } ?: return false
         }
         withContext(Dispatchers.IO) {
-            val sealed = KeyVault.seal(cipher, pem.toByteArray(Charsets.UTF_8))
-            val e = KeyVault.Entry()
-            e.type = KeyVault.TYPE_APK
-            e.label = label
-            e.sigAlg = alg
-            e.certB64 = chain.joinToString("\n") { KeyVault.b64(it.encoded) }
-            e.sealed = sealed
-            e.kek = KeyVault.KEK_CURRENT
-            KeyVault.addEntry(activity, e)
-            AgentLog.add("UI", "已加密保存 APK 证书 $label ($alg, ${sealed.totalBytes()}B)")
+            val plain = pem.toByteArray(Charsets.UTF_8)
+            try {
+                val sealed = KeyVault.seal(cipher, plain)
+                val e = KeyVault.Entry()
+                e.type = KeyVault.TYPE_APK
+                e.label = label
+                e.sigAlg = alg
+                e.certB64 = chain.joinToString("\n") { KeyVault.b64(it.encoded) }
+                e.sealed = sealed
+                e.kek = KeyVault.KEK_CURRENT
+                KeyVault.addEntry(activity, e)
+                AgentLog.add("UI", "已加密保存 APK 证书 $label ($alg, ${sealed.totalBytes()}B)")
+            } finally {
+                java.util.Arrays.fill(plain, 0)
+            }
         }
         true
     } catch (t: Throwable) {

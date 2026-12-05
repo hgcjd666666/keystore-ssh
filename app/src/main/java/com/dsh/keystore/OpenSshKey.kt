@@ -67,6 +67,25 @@ object OpenSshKey {
     }
 
     /**
+     * 用 seed 推导公钥，和 public blob 里那段比对。
+     * PEM 的 public 段和 private 段理论上可以互相不一致（改坏或伪造的文件），
+     * 那样导入后列表里显示的公钥和真正能签的私钥对不上，服务器永远不认。
+     */
+    fun verifySeedMatchesBlob(seed: ByteArray, pubBlob: ByteArray): Boolean = try {
+        val r = SshAgentProtocol.Reader(pubBlob, 0)
+        if (String(r.string(), StandardCharsets.US_ASCII) != SshAgentProtocol.ED25519) {
+            false
+        } else {
+            val pub = r.string()
+            val derived = org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters(seed, 0)
+                .generatePublicKey().encoded
+            pub.contentEquals(derived)
+        }
+    } catch (t: Throwable) {
+        false
+    }
+
+    /**
      * 私钥里附带的 comment（authorized_keys 里公钥行末尾那段）。
      * OpenSSH 把它放在私有段：checkint1 | checkint2 | keytype | pub | priv | comment。
      * 拿不到就返回空串，不影响导入。

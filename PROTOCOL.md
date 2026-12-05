@@ -98,6 +98,7 @@ value len 字节
 | `0x08` | ETOOBIG | 超过第 8 节的上限 | 换小包或分片 |
 | `0x09` | EPEER | 对端身份校验失败 | 安全拒绝，不要重试 |
 | `0x0A` | EVERSION | 协议版本不支持 | 升级对端 |
+| `0x0B` | EVERIFY | 请求未通过校验（SSH 服务器身份对不上等） | 不要重试，检查 hostkey / session-bind |
 
 `status` 是给程序判断的，`MSG` 是给人看的。两者都要填，不要只在 `MSG` 里写原因。
 

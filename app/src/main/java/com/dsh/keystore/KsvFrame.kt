@@ -63,6 +63,9 @@ object KsvFrame {
     const val EPEER = 0x09
     const val EVERSION = 0x0A
 
+    /** 请求未通过校验（如 SSH 服务器身份对不上）——拒绝执行，但不代表内部出错 */
+    const val EVERIFY = 0x0B
+
     // ---- tag
     const val TAG_ALG = 0x01
     const val TAG_KEY = 0x02
@@ -131,6 +134,7 @@ object KsvFrame {
         ETOOBIG -> "ETOOBIG"
         EPEER -> "EPEER"
         EVERSION -> "EVERSION"
+        EVERIFY -> "EVERIFY"
         else -> "E?" + s
     }
 
