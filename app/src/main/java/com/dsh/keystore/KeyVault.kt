@@ -75,15 +75,34 @@ object KeyVault {
             return try { unb64(certB64.split("\n")[0]) } catch (t: Throwable) { null }
         }
 
-        /** 形如 SHA256:xxxx 的指纹，仅用于界面展示，不参与匹配 */
+        /**
+         * 界面展示用的指纹，不参与匹配。
+         * SSH 用 OpenSSH 的 SHA256:base64url，能和 ssh-keygen -lf 对上；
+         * APK 用 apksigner --print-certs 那种小写 hex，能和发布流程里看到的对上。
+         */
         fun fingerprint(): String = try {
             val bytes = if (isApk()) (certDer() ?: ByteArray(0)) else pubBlob()
             val d = MessageDigest.getInstance("SHA-256").digest(bytes)
-            "SHA256:" + Base64.encodeToString(d, Base64.NO_WRAP or Base64.NO_PADDING)
-                .replace(String(charArrayOf(43.toChar())), "-")
-                .replace("/", "_")
+            if (isApk()) {
+                hexLower(d)
+            } else {
+                "SHA256:" + Base64.encodeToString(d, Base64.NO_WRAP or Base64.NO_PADDING)
+                    .replace(String(charArrayOf(43.toChar())), "-")
+                    .replace("/", "_")
+            }
         } catch (t: Throwable) {
             "?"
+        }
+
+        private fun hexLower(b: ByteArray): String {
+            val hex = "0123456789abcdef"
+            val sb = StringBuilder(b.size * 2)
+            for (x in b) {
+                val v = x.toInt() and 0xFF
+                sb.append(hex[v ushr 4])
+                sb.append(hex[v and 0xF])
+            }
+            return sb.toString()
         }
 
         fun displayLabel(): String = if (label.isEmpty()) id else label

@@ -146,8 +146,14 @@ fun App(activity: Activity) {
 
     fun copyPublic(key: KeyVm) {
         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("ssh public key", key.pubLine))
-        toast(activity.getString(R.string.toast_pub_copied))
+        if (key.type == KeyVault.TYPE_APK) {
+            // APK 条目没有公钥行，hex 指纹最有用（和 apksigner --print-certs 一致）
+            cm.setPrimaryClip(ClipData.newPlainText("cert fingerprint", key.fingerprint))
+            toast("指纹已复制")
+        } else {
+            cm.setPrimaryClip(ClipData.newPlainText("ssh public key", key.pubLine))
+            toast(activity.getString(R.string.toast_pub_copied))
+        }
     }
 
     fun generate(comment: String) {
@@ -437,21 +443,27 @@ private fun KeyCard(key: KeyVm, onCopy: () -> Unit, onDelete: () -> Unit) {
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(4.dp))
-            SelectionContainer {
-                Text(
-                    if (key.type == KeyVault.TYPE_APK) "APK 签名证书 · " + key.fingerprint else key.pubLine,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            // SSH 这里显示公钥行（可选中复制）；APK 的指纹上面已经有一行，不再重复
+            if (key.type != KeyVault.TYPE_APK) {
+                Spacer(Modifier.height(4.dp))
+                SelectionContainer {
+                    Text(
+                        key.pubLine,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             Spacer(Modifier.height(6.dp))
             Row {
                 TextButton(onClick = onCopy) {
                     Icon(Icons.Filled.ContentCopy, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.action_copy_pub))
+                    Text(
+                        if (key.type == KeyVault.TYPE_APK) "复制指纹"
+                        else stringResource(R.string.action_copy_pub)
+                    )
                 }
                 TextButton(onClick = onDelete) {
                     Icon(Icons.Filled.Delete, null, Modifier.size(16.dp),
