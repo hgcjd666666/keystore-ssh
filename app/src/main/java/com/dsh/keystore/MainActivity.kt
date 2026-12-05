@@ -115,23 +115,29 @@ fun App(activity: Activity) {
     var logs by remember { mutableStateOf<List<String>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
 
-    suspend fun refresh() {
+    /**
+     * 密钥列表只在增删后刷新，不进每秒轮询：listEntries 会重新解析整个 JSON，
+     * 并对每个条目把私钥密文 base64 解一遍、再算一次 SHA-256 指纹，纯属白烧。
+     */
+    suspend fun reloadKeys() {
         val app = ctx.applicationContext
-        withContext(Dispatchers.IO) {
-            keys = KeyVault.listEntries(app).map {
+        val list = withContext(Dispatchers.IO) {
+            KeyVault.listEntries(app).map {
                 KeyVm(it.id, it.label, it.fingerprint(), it.pubLine, it.type)
             }
         }
-        logs = AgentLog.snapshot()
+        keys = list
     }
 
     LaunchedEffect(Unit) {
+        try {
+            reloadKeys()
+        } catch (t: Throwable) {
+            AgentLog.add("UI", "读取密钥失败: $t")
+        }
         while (isActive) {
-            try {
-                refresh()
-            } catch (t: Throwable) {
-                AgentLog.add("UI", "refresh failed: $t")
-            }
+            // 只轮询日志：环形缓冲最多 800 条字符串，拷贝一下很便宜
+            logs = AgentLog.snapshot()
             delay(1000)
         }
     }
@@ -156,7 +162,7 @@ fun App(activity: Activity) {
                 val ok = saveKey(activity, res.privatePem, res.publicLine, pubBlob, comment)
                 AgentLog.add("UI", if (ok) "已生成 $comment (${res.algo})" else "生成取消")
                 if (ok) toast(activity.getString(R.string.toast_saved, comment))
-                if (ok) refresh()
+                if (ok) reloadKeys()
             } catch (t: Throwable) {
                 AgentLog.add("UI", "generate failed: $t")
                 toast(activity.getString(R.string.toast_generate_failed, t.message))
@@ -193,7 +199,7 @@ fun App(activity: Activity) {
                 val ok = saveKey(activity, pem, pubLine, blob, comment)
                 AgentLog.add("UI", if (ok) "已导入 $comment" else "导入取消")
                 if (ok) toast(activity.getString(R.string.toast_imported, comment))
-                if (ok) refresh()
+                if (ok) reloadKeys()
             } catch (t: Throwable) {
                 AgentLog.add("UI", "import failed: $t")
                 toast(activity.getString(R.string.toast_import_failed, t.message))
@@ -233,7 +239,7 @@ fun App(activity: Activity) {
                 val ok = saveApkKey(activity, keyPem, label, alg, chain)
                 AgentLog.add("UI", if (ok) "已导入 APK 证书 $label ($alg)" else "导入取消")
                 if (ok) toast("已保存 APK 证书: $label")
-                if (ok) refresh()
+                if (ok) reloadKeys()
             } catch (t: Throwable) {
                 AgentLog.add("UI", "import apk failed: $t")
                 toast("导入失败: " + t.message)
@@ -248,7 +254,7 @@ fun App(activity: Activity) {
             withContext(Dispatchers.IO) { KeyVault.removeEntry(ctx, key.id) }
             AgentLog.add("UI", "已删除 ${key.comment.ifEmpty { key.id }}")
             toast(activity.getString(R.string.toast_deleted))
-            refresh()
+            reloadKeys()
         }
     }
 
