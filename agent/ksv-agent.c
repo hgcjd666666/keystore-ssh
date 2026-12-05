@@ -121,6 +121,8 @@ static int g_listen_port = LISTEN_PORT;
 #define SSH2_AGENTC_SIGN_REQUEST      13
 #define SSH2_AGENT_SIGN_RESPONSE      14
 
+static void klog(const char *fmt, ...);
+
 // ---------------------------------------------------------------- 动态缓冲
 
 typedef struct {
@@ -273,16 +275,16 @@ static char *extract_prefs_entries(const char *xml) {
     return unescape_xml(p, (size_t) (end - p));
 }
 
-/** 解析 key_entries：[{"id":..,"comment":..,"pubLine":..,"pubBlob":..,"iv":..,"ct":..}] */
+/** 解析 key_entries：[{"id":..,"type":"ssh"|"apk","label":..,"pubLine":..,"pubBlob":..,"iv":..,"ct":..}] */
 static int parse_entries_json(const char *json, ksv_key_t **out) {
     int cap = 16, n = 0;
     ksv_key_t *keys = calloc(cap, sizeof(ksv_key_t));
     if (!keys) return -1;
     const char *p = json;
     for (;;) {
-        const char *cs = strstr(p, "\"comment\":\"");
+        const char *cs = strstr(p, "\"label\":\"");
         if (!cs) break;
-        cs += strlen("\"comment\":\"");
+        cs += strlen("\"label\":\"");
         const char *ce = strchr(cs, '"');
         if (!ce) break;
         const char *ps = strstr(ce, "\"pubBlob\":\"");
@@ -290,11 +292,13 @@ static int parse_entries_json(const char *json, ksv_key_t **out) {
         ps += strlen("\"pubBlob\":\"");
         const char *pe = strchr(ps, '"');
         if (!pe) break;
+        p = pe;
+        // APK 条目的 pubBlob 是空串，只有 SSH 钥匙才有公钥 blob
+        if (pe == ps) continue;
         if (n >= cap) { cap *= 2; keys = realloc(keys, cap * sizeof(ksv_key_t)); }
         keys[n].comment = strndup(cs, (size_t) (ce - cs));
         keys[n].pub = strndup(ps, (size_t) (pe - ps));
         n++;
-        p = pe;
     }
     *out = keys;
     return n;
@@ -310,7 +314,12 @@ static int load_pubkeys(ksv_key_t **out) {
             int n = parse_entries_json(json, out);
             free(json);
             if (n > 0) return n;
+            klog("prefs 里没有 SSH 条目");
+        } else {
+            klog("prefs 里找不到 key_entries");
         }
+    } else {
+        klog("读不到 %s", PREFS_PATH);
     }
     *out = NULL;
     return 0;
