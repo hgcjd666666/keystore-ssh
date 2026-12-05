@@ -16,8 +16,7 @@
 //
 // 编译：NDK clang -O2 -o ksv-agent ksv-agent.c
 // 运行：
-//   su -c '/data/local/tmp/ksv-agent -s /data/local/tmp/ksv-agent.sock \
-//          -l /data/local/tmp/ksv-agent.log'
+//   su -c '/data/local/tmp/ksv-agent -s /data/local/tmp/ksv-agent.sock -l /data/local/tmp/ksv-agent.log'
 //
 // 模块卸载后本来就得重启，所以不需要 uninstall.sh，也不做存活监视。
 
@@ -51,6 +50,62 @@
 #define AM_PATH          "/system/bin/am"
 #define SIGN_COMPONENT   "com.dsh.keystore/.SignActivity"
 #define SIGN_TIMEOUT_MS  120000
+#define KSV_AGENT_VERSION "ksv-agent/0.3"
+
+// ---- KSV 帧协议 v1（规范见仓库根 PROTOCOL.md）
+// 连接首 4 字节 "KSV"+版本，之后每帧 = 16 字节头 + TLV 载荷。
+#define KSV_MAGIC0       0x4B   // 'K'
+#define KSV_MAGIC1       0x53   // 'S'
+#define KSV_MAGIC2       0x56   // 'V'
+#define KSV_VERSION      0x01
+#define KSV_HDR_LEN      16
+#define KSV_MAX_PAYLOAD  (1u << 20)
+#define KSV_MAX_DATA     (32u * 1024)    // 走 am 命令行，bionic 的 ARG_MAX 只有 128KiB
+#define KSV_MAX_SIG      (16u * 1024)
+#define KSV_MAX_CERT     (16u * 1024)
+#define KSV_MAX_TLV      64
+
+#define KSV_OP_HELLO     0x01
+#define KSV_OP_SIGN      0x02
+#define KSV_OP_CERT      0x03
+#define KSV_OP_PING      0x04
+#define KSV_OP_BYE       0x10
+#define KSV_OP_SIGN_OK   0x80
+#define KSV_OP_CERT_OK   0x81
+#define KSV_OP_PING_OK   0x82
+#define KSV_OP_HELLO_OK  0x83
+#define KSV_OP_ERR       0xFF
+
+#define KSV_OK           0x00
+#define KSV_EBADREQ      0x01
+#define KSV_EOPNOTSUPP   0x02
+#define KSV_ENOKEY       0x03
+#define KSV_EALG         0x04
+#define KSV_EDENIED      0x05
+#define KSV_ETIMEOUT     0x06
+#define KSV_EINTERNAL    0x07
+#define KSV_ETOOBIG      0x08
+#define KSV_EPEER        0x09
+#define KSV_EVERSION     0x0A
+
+#define KSV_TAG_ALG        0x01
+#define KSV_TAG_KEY        0x02
+#define KSV_TAG_DATA       0x03
+#define KSV_TAG_SIG        0x04
+#define KSV_TAG_SCOPE      0x05
+#define KSV_TAG_PEER       0x06
+#define KSV_TAG_HOSTKEY    0x07
+#define KSV_TAG_SESSION_ID 0x08
+#define KSV_TAG_BIND_SIG   0x09
+#define KSV_TAG_TARGET     0x0A
+#define KSV_TAG_CERT       0x0B
+#define KSV_TAG_MSG        0x0C
+#define KSV_TAG_CLIENT     0x0D
+#define KSV_TAG_REASON     0x0E
+#define KSV_TAG_PUBBLOB    0x10
+
+#define KSV_SCOPE_SSH    0x01
+#define KSV_SCOPE_APK    0x02
 
 // 实际监听的 TCP 端口：7022 被占用时退避到内核分配的随机端口，
 // UDP 发现会把这个值回报给 PC，所以端口变了也不影响连接。
@@ -263,17 +318,45 @@ static int load_pubkeys(ksv_key_t **out) {
 
 // ---------------------------------------------------------------- 协议读写
 
-static int read_packet(int fd, buf_t *out) {
-    unsigned char hdr[4];
-    if (read(fd, hdr, 4) != 4) return -1;
-    unsigned len = ((unsigned) hdr[0] << 24) | ((unsigned) hdr[1] << 16)
-                 | ((unsigned) hdr[2] << 8) | hdr[3];
+static int read_full(int fd, unsigned char *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        got += (size_t) r;
+    }
+    return 0;
+}
+
+static unsigned be32(const unsigned char *p) {
+    return ((unsigned) p[0] << 24) | ((unsigned) p[1] << 16)
+         | ((unsigned) p[2] << 8) | (unsigned) p[3];
+}
+
+static void put_be32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char) ((v >> 24) & 0xff);
+    p[1] = (unsigned char) ((v >> 16) & 0xff);
+    p[2] = (unsigned char) ((v >> 8) & 0xff);
+    p[3] = (unsigned char) (v & 0xff);
+}
+
+/** 4 字节包长头已经读出来时用这个：TCP 可能分包，body 必须读满 */
+static int read_packet_hdr(int fd, const unsigned char hdr[4], buf_t *out) {
+    unsigned len = be32(hdr);
     if (len == 0 || len > (1u << 20)) return -1;
     buf_init(out);
     buf_reserve(out, len);
-    if (read(fd, out->p, len) != (ssize_t) len) return -1;
+    if (read_full(fd, out->p, len) != 0) return -1;
     out->len = len;
     return 0;
+}
+
+static int read_packet(int fd, buf_t *out) {
+    unsigned char hdr[4];
+    /* TCP 可能分包，必须读满 4 字节；EINTR 也要重试 */
+    if (read_full(fd, hdr, 4) != 0) return -1;
+    return read_packet_hdr(fd, hdr, out);
 }
 
 static int write_packet(int fd, const buf_t *b) {
@@ -300,7 +383,7 @@ static int read_string(const unsigned char *p, size_t len, size_t *pos,
 
 // ---------------------------------------------------------------- 拉起 app 签名
 
-static void logf(const char *fmt, ...) {
+static void klog(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -308,52 +391,267 @@ static void logf(const char *fmt, ...) {
     fputc('\n', stderr);
 }
 
-/**
- * 让 app 对 data 签名。返回 malloc 的签名 blob（SSH 格式），失败返回 NULL。
- * key_b64  公钥 blob 的 base64（app 用它找密钥）
- * data     待签数据
- */
-static unsigned char *ask_app_sign(const char *key_b64, const unsigned char *data,
-                                   size_t data_len, const char *peer_ip,
-                                   const unsigned char *hostkey, size_t hostkey_len,
-                                   const unsigned char *session_id, size_t session_id_len,
-                                   const unsigned char *bind_sig, size_t bind_sig_len,
-                                   const char *target, size_t *sig_out_len) {
-    char *data_b64 = b64_encode(data, data_len);
-    char *hostkey_b64 = (hostkey && hostkey_len > 0) ? b64_encode(hostkey, hostkey_len) : NULL;
-    char *sid_b64 = (session_id && session_id_len > 0) ? b64_encode(session_id, session_id_len) : NULL;
-    char *sig_b64 = (bind_sig && bind_sig_len > 0) ? b64_encode(bind_sig, bind_sig_len) : NULL;
-    if (!data_b64) { free(hostkey_b64); free(sid_b64); free(sig_b64); return NULL; }
+// ---------------------------------------------------------------- KSV 帧协议
+// 规范见仓库根 PROTOCOL.md。连接首 4 字节是 "KSV"+版本，之后每帧是：
+//   16 字节头（magic/version/opcode/status/flags/request_id/payload_len）+ TLV 载荷
+// TLV: tag(1) | len(2 大端) | value(len)，未知 tag 必须跳过。
 
-    // 临时本地 socket，app 签完写结果
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) { free(data_b64); return NULL; }
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sa.sin_port = 0;
-    if (bind(lfd, (struct sockaddr *) &sa, sizeof sa) < 0 || listen(lfd, 1) < 0) {
-        close(lfd);
-        free(data_b64);
-        return NULL;
+typedef struct {
+    unsigned char version;
+    unsigned char opcode;
+    unsigned char status;
+    unsigned flags;
+    unsigned request_id;
+} ksv_frame_t;
+
+static int write_all(int fd, const void *data, size_t n) {
+    const unsigned char *p = data;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t) w;
     }
-    socklen_t sl = sizeof sa;
-    getsockname(lfd, (struct sockaddr *) &sa, &sl);
-    char port_str[16];
-    snprintf(port_str, sizeof port_str, "%u", ntohs(sa.sin_port));
+    return 0;
+}
+
+// ---- TLV 构造
+
+static void tlv_put(buf_t *b, unsigned char tag, const void *v, size_t n) {
+    unsigned char h[3] = {tag, (unsigned char) ((n >> 8) & 0xff), (unsigned char) (n & 0xff)};
+    buf_put(b, h, 3);
+    if (n) buf_put(b, v, n);
+}
+
+static void tlv_put_str(buf_t *b, unsigned char tag, const char *s) {
+    tlv_put(b, tag, s, strlen(s));
+}
+
+static void tlv_put_u8(buf_t *b, unsigned char tag, unsigned char v) {
+    tlv_put(b, tag, &v, 1);
+}
+
+// ---- TLV 解析
+
+typedef struct {
+    const unsigned char *p;
+    size_t len;
+    size_t pos;
+} tlv_t;
+
+static void tlv_init(tlv_t *t, const buf_t *b) {
+    t->p = b->p;
+    t->len = b->len;
+    t->pos = 0;
+}
+
+/** 取下一个 TLV：1 成功，0 结束，-1 格式错 */
+static int tlv_next(tlv_t *t, unsigned char *tag, const unsigned char **v, size_t *n) {
+    if (t->pos == t->len) return 0;
+    if (t->pos + 3 > t->len) return -1;
+    *tag = t->p[t->pos];
+    size_t l = ((size_t) t->p[t->pos + 1] << 8) | t->p[t->pos + 2];
+    t->pos += 3;
+    if (t->pos + l > t->len) return -1;
+    *v = t->p + t->pos;
+    *n = l;
+    t->pos += l;
+    return 1;
+}
+
+// ---- 帧读写
+
+/**
+ * 读一帧。first4 非 NULL 表示连接首 4 字节（魔数）已经读过了。
+ * 返回 0 成功，-1 传输错误/格式非法，-2 版本不支持。
+ */
+static int ksv_read_frame(int fd, const unsigned char *first4, ksv_frame_t *f, buf_t *pl) {
+    unsigned char hdr[KSV_HDR_LEN];
+    if (first4) {
+        memcpy(hdr, first4, 4);
+        if (read_full(fd, hdr + 4, KSV_HDR_LEN - 4) != 0) return -1;
+    } else if (read_full(fd, hdr, KSV_HDR_LEN) != 0) {
+        return -1;
+    }
+    if (hdr[0] != KSV_MAGIC0 || hdr[1] != KSV_MAGIC1 || hdr[2] != KSV_MAGIC2) return -1;
+    f->version = hdr[3];
+    if (f->version != KSV_VERSION) return -2;
+    f->opcode = hdr[4];
+    f->status = hdr[5];
+    f->flags = ((unsigned) hdr[6] << 8) | hdr[7];
+    if (f->flags != 0) return -1;
+    f->request_id = be32(hdr + 8);
+    unsigned len = be32(hdr + 12);
+    if (len > KSV_MAX_PAYLOAD) return -1;
+    buf_init(pl);
+    if (len > 0) {
+        buf_reserve(pl, len);
+        if (read_full(fd, pl->p, len) != 0) return -1;
+    }
+    pl->len = len;
+    return 0;
+}
+
+static int ksv_write_frame(int fd, unsigned char opcode, unsigned char status,
+                           unsigned rid, const void *payload, size_t len) {
+    unsigned char hdr[KSV_HDR_LEN] = {
+            KSV_MAGIC0, KSV_MAGIC1, KSV_MAGIC2, KSV_VERSION,
+            opcode, status, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    put_be32(hdr + 8, rid);
+    put_be32(hdr + 12, (unsigned) len);
+    if (write_all(fd, hdr, KSV_HDR_LEN) != 0) return -1;
+    if (len && write_all(fd, payload, len) != 0) return -1;
+    return 0;
+}
+
+/** 回一帧错误：status 给程序判断，msg 给人看（必须单行） */
+static void ksv_reply_err(int fd, unsigned rid, unsigned char status, const char *msg) {
+    buf_t b;
+    buf_init(&b);
+    if (msg && *msg) tlv_put_str(&b, KSV_TAG_MSG, msg);
+    ksv_write_frame(fd, KSV_OP_ERR, status, rid, b.p, b.len);
+    free(b.p);
+}
+
+/** 从任意帧里把 MSG 打出来，只用于日志 */
+static void log_ksv_msg(const buf_t *pl, unsigned opcode, unsigned status) {
+    tlv_t t;
+    tlv_init(&t, pl);
+    unsigned char tag;
+    const unsigned char *v;
+    size_t n;
+    while (tlv_next(&t, &tag, &v, &n) == 1) {
+        if (tag == KSV_TAG_MSG) {
+            klog("app 回帧: opcode=%u status=%u msg=%.*s", opcode, status, (int) n, (const char *) v);
+            return;
+        }
+    }
+    klog("app 回帧: opcode=%u status=%u", opcode, status);
+}
+
+/* ---------------------------------------------------------------- App 回传通道
+ *
+ * 拉起 SignActivity 时把临时 unix socket 路径通过 --es sock 传进去，
+ * App 签完连这个 socket 回传，并用 SO_PEERCRED 校验对端 uid == 0（agent 是 root）。
+ * 恶意 App 自己 am start 时只能给出自己的 socket，uid 对不上，回传会被拒。
+ */
+
+/*
+ * abstract namespace（sun_path[0] == 0）：不落文件系统，
+ * 不受 /tmp 目录权限、App 的 mount namespace 影响，也没有清理问题。
+ * name 不带前导 @，传 Intent 时再加。
+ */
+static int make_req_socket(char *name, size_t cap) {
+    static unsigned seq = 0;
+    snprintf(name, cap, "ksv-req-%d-%u", (int) getpid(), ++seq);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    size_t n = strlen(name);
+    if (n + 1 > sizeof sa.sun_path) {
+        close(fd);
+        return -1;
+    }
+    memcpy(sa.sun_path + 1, name, n);
+    socklen_t len = (socklen_t) (offsetof(struct sockaddr_un, sun_path) + 1 + n);
+    if (bind(fd, (struct sockaddr *) &sa, len) < 0 || listen(fd, 1) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/** app 的 uid（从 data 目录属主取），取不到返回 (uid_t)-1 */
+static uid_t app_uid(void) {
+    static uid_t cached = (uid_t) -1;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        struct stat st;
+        if (stat("/data/data/com.dsh.keystore", &st) == 0) cached = st.st_uid;
+    }
+    return cached;
+}
+
+/**
+ * 等 App 连回临时 socket 并读一帧响应。
+ * 用 SO_PEERCRED 校验对端就是本机的 app（agent 是 root，别的进程不该能往里写结果）。
+ * 返回 0 成功，-1 超时/传输错误。
+ */
+static int ksv_recv_app_frame(int lfd, int timeout_ms, ksv_frame_t *f, buf_t *pl) {
+    struct pollfd pfd = {.fd = lfd, .events = POLLIN};
+    if (poll(&pfd, 1, timeout_ms) <= 0) return -1;
+    int cfd = accept(lfd, NULL, NULL);
+    if (cfd < 0) return -1;
+
+    struct ucred cr;
+    socklen_t cl = sizeof cr;
+    uid_t want = app_uid();
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
+        want != (uid_t) -1 && cr.uid != want) {
+        klog("回传 socket 对端 uid=%d，期望 %d，丢弃", (int) cr.uid, (int) want);
+        close(cfd);
+        return -1;
+    }
+
+    struct timeval tv = {.tv_sec = 10, .tv_usec = 0};
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    int rc = ksv_read_frame(cfd, NULL, f, pl);
+    close(cfd);
+    return rc;
+}
+
+static unsigned next_reqid(void) {
+    static unsigned seq = 0;
+    return ((((unsigned) getpid()) & 0xffffu) << 16) ^ (++seq);
+}
+
+/**
+ * 把一帧请求交给 App（am start + abstract socket 回传）并等回帧。
+ * 成功返回 0，响应帧在 *f / *pl 里，调用方负责 free(pl->p)。
+ */
+static int ksv_call_app(unsigned char opcode, unsigned rid, const buf_t *req,
+                        ksv_frame_t *f, buf_t *pl) {
+    char sock_name[128];
+    int lfd = make_req_socket(sock_name, sizeof sock_name);
+    if (lfd < 0) {
+        klog("建回传 socket 失败");
+        return -1;
+    }
+    char sock_arg[160];
+    snprintf(sock_arg, sizeof sock_arg, "@%s", sock_name);
+
+    buf_t frame;
+    buf_init(&frame);
+    unsigned char hdr[KSV_HDR_LEN] = {0};
+    hdr[0] = KSV_MAGIC0;
+    hdr[1] = KSV_MAGIC1;
+    hdr[2] = KSV_MAGIC2;
+    hdr[3] = KSV_VERSION;
+    hdr[4] = opcode;
+    hdr[5] = 0;
+    put_be32(hdr + 8, rid);
+    put_be32(hdr + 12, (unsigned) req->len);
+    buf_put(&frame, hdr, KSV_HDR_LEN);
+    if (req->len) buf_put(&frame, req->p, req->len);
+
+    char *b64 = b64_encode(frame.p, frame.len);
+    free(frame.p);
+    if (!b64) {
+        close(lfd);
+        return -1;
+    }
 
     char *argv[] = {
             "am", "start", "-n", SIGN_COMPONENT,
-            "--es", "key", (char *) key_b64,
-            "--es", "data", data_b64,
-            "--es", "host", "127.0.0.1",
-            "--ei", "port", port_str,
-            "--es", "peer", (char *) (peer_ip ? peer_ip : ""),
-            "--es", "hostkey", hostkey_b64 ? hostkey_b64 : "",
-            "--es", "session_id", sid_b64 ? sid_b64 : "",
-            "--es", "bind_sig", sig_b64 ? sig_b64 : "",
-            "--es", "server", (char *) (target ? target : ""),
+            "--es", "ksv", b64,
+            "--es", "sock", sock_arg,
             NULL
     };
     pid_t pid = fork();
@@ -364,40 +662,272 @@ static unsigned char *ask_app_sign(const char *key_b64, const unsigned char *dat
         _exit(127);
     }
     if (pid > 0) waitpid(pid, NULL, 0);
-    free(data_b64);
-    free(hostkey_b64);
-    free(sid_b64);
-    free(sig_b64);
+    free(b64);
 
-    // 等 app 回传
-    struct pollfd pfd = {.fd = lfd, .events = POLLIN};
-    int pr = poll(&pfd, 1, SIGN_TIMEOUT_MS);
-    if (pr <= 0) {
-        logf("签名超时/无回应（app 没拉起或指纹未通过）");
-        close(lfd);
-        return NULL;
-    }
-    int cfd = accept(lfd, NULL, NULL);
+    int rc = ksv_recv_app_frame(lfd, SIGN_TIMEOUT_MS, f, pl);
     close(lfd);
-    if (cfd < 0) return NULL;
+    if (rc != 0) {
+        klog("app 无响应/超时（没拉起或指纹未通过）");
+        return -1;
+    }
+    return 0;
+}
 
-    char line[8192];
-    ssize_t n = read(cfd, line, sizeof line - 1);
-    close(cfd);
-    if (n <= 0) return NULL;
-    line[n] = 0;
-    char *nl = strchr(line, '\n');
-    if (nl) *nl = 0;
-
-    if (strncmp(line, "OK ", 3) != 0) {
-        logf("app 拒绝签名: %s", line);
+/**
+ * 让 app 对 data 签名（SSH 通道）。返回 malloc 的 SSH 格式签名，失败返回 NULL。
+ * key_blob / key_len 是公钥 blob 原始字节，app 用它定位条目。
+ */
+static unsigned char *ask_app_sign(const unsigned char *key_blob, size_t key_len,
+                                   const unsigned char *data, size_t data_len,
+                                   const char *peer_ip,
+                                   const unsigned char *hostkey, size_t hostkey_len,
+                                   const unsigned char *session_id, size_t session_id_len,
+                                   const unsigned char *bind_sig, size_t bind_sig_len,
+                                   size_t *sig_out_len) {
+    if (data_len > KSV_MAX_DATA) {
+        klog("待签数据 %zuB 超过上限", data_len);
         return NULL;
     }
-    size_t raw_len = 0;
-    unsigned char *raw = b64_decode(line + 3, &raw_len);
-    if (!raw) return NULL;
-    *sig_out_len = raw_len;
-    return raw;
+
+    buf_t req;
+    buf_init(&req);
+    tlv_put_u8(&req, KSV_TAG_SCOPE, KSV_SCOPE_SSH);
+    tlv_put(&req, KSV_TAG_PUBBLOB, key_blob, key_len);
+    tlv_put(&req, KSV_TAG_DATA, data, data_len);
+    if (hostkey && hostkey_len) tlv_put(&req, KSV_TAG_HOSTKEY, hostkey, hostkey_len);
+    if (session_id && session_id_len) tlv_put(&req, KSV_TAG_SESSION_ID, session_id, session_id_len);
+    if (bind_sig && bind_sig_len) tlv_put(&req, KSV_TAG_BIND_SIG, bind_sig, bind_sig_len);
+    if (peer_ip) tlv_put_str(&req, KSV_TAG_PEER, peer_ip);
+
+    ksv_frame_t rf;
+    buf_t rpl;
+    unsigned char *sig = NULL;
+    if (ksv_call_app(KSV_OP_SIGN, next_reqid(), &req, &rf, &rpl) == 0) {
+        if (rf.opcode == KSV_OP_SIGN_OK && rf.status == KSV_OK) {
+            tlv_t t;
+            tlv_init(&t, &rpl);
+            unsigned char tag;
+            const unsigned char *v;
+            size_t n;
+            while (tlv_next(&t, &tag, &v, &n) == 1) {
+                if (tag == KSV_TAG_SIG && n > 0 && n <= KSV_MAX_SIG) {
+                    sig = malloc(n);
+                    if (sig) {
+                        memcpy(sig, v, n);
+                        *sig_out_len = n;
+                    }
+                    break;
+                }
+            }
+            if (!sig) klog("app 回了 SIGN_OK 但没带签名");
+        } else {
+            log_ksv_msg(&rpl, rf.opcode, rf.status);
+        }
+        free(rpl.p);
+    }
+    free(req.p);
+    return sig;
+}
+
+// ---------------------------------------------------------------- KSV 请求处理
+//
+// PC 端通过 KSV 帧协议请求 APK 签名和证书查询（规范见 PROTOCOL.md）。
+// agent 只做参数校验和转发，从不接触私钥。
+
+/* 只放行 v2/v3 会用到的签名算法，避免任意 JCA 算法名透传给 App */
+static int apk_alg_allowed(const char *alg) {
+    static const char *ok[] = {
+            "SHA256withRSA", "SHA512withRSA",
+            "SHA256withECDSA", "SHA512withECDSA",
+    };
+    for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++) {
+        if (strcmp(alg, ok[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+/** 从 TLV 里取指定 tag 的文本值；缺失或超长返回 0 */
+static int tlv_copy_str(const buf_t *pl, unsigned char want, char *out, size_t cap) {
+    tlv_t t;
+    tlv_init(&t, pl);
+    unsigned char tag;
+    const unsigned char *v;
+    size_t n;
+    while (tlv_next(&t, &tag, &v, &n) == 1) {
+        if (tag == want && n > 0 && n < cap) {
+            memcpy(out, v, n);
+            out[n] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * SIGN：PC 请求 APK 签名。这里只校验参数，真正解私钥的是 App。
+ * App 的 status 原样回给 PC，让 PC 能区分"用户拒绝"和"超时"。
+ */
+static void ksv_do_sign(int fd, const ksv_frame_t *f, const buf_t *pl, const char *peer_ip) {
+    if (f->status != KSV_OK) {
+        ksv_reply_err(fd, f->request_id, KSV_EBADREQ, "请求帧 status 必须为 0");
+        return;
+    }
+
+    char alg[64] = {0};
+    char keyref[160] = {0};
+    unsigned scope = 0;
+    const unsigned char *data = NULL;
+    size_t data_len = 0;
+
+    tlv_t t;
+    tlv_init(&t, pl);
+    unsigned char tag;
+    const unsigned char *v;
+    size_t n;
+    int count = 0;
+    while (tlv_next(&t, &tag, &v, &n) == 1) {
+        if (++count > KSV_MAX_TLV) {
+            ksv_reply_err(fd, f->request_id, KSV_EBADREQ, "TLV 过多");
+            return;
+        }
+        switch (tag) {
+            case KSV_TAG_SCOPE:
+                if (n >= 1) scope = v[0];
+                break;
+            case KSV_TAG_ALG:
+                if (n > 0 && n < sizeof alg) { memcpy(alg, v, n); alg[n] = 0; }
+                break;
+            case KSV_TAG_KEY:
+                if (n > 0 && n < sizeof keyref) { memcpy(keyref, v, n); keyref[n] = 0; }
+                break;
+            case KSV_TAG_DATA:
+                data = v;
+                data_len = n;
+                break;
+            default:
+                break;      /* 未知 tag 跳过 */
+        }
+    }
+
+    if (!(scope & KSV_SCOPE_APK)) {
+        ksv_reply_err(fd, f->request_id, KSV_EBADREQ, "SCOPE 不含 APK");
+        return;
+    }
+    if (!alg[0] || !keyref[0] || !data || data_len == 0) {
+        ksv_reply_err(fd, f->request_id, KSV_EBADREQ, "缺少 alg/key/data");
+        return;
+    }
+    if (!apk_alg_allowed(alg)) {
+        klog("拒绝未白名单的签名算法: %s", alg);
+        ksv_reply_err(fd, f->request_id, KSV_EALG, alg);
+        return;
+    }
+    if (data_len > KSV_MAX_DATA) {
+        ksv_reply_err(fd, f->request_id, KSV_ETOOBIG, "data 超过 32KiB");
+        return;
+    }
+
+    /* 转发给 app：重建一份只含已知字段的 TLV，再补 PEER */
+    buf_t req;
+    buf_init(&req);
+    tlv_put_u8(&req, KSV_TAG_SCOPE, KSV_SCOPE_APK);
+    tlv_put(&req, KSV_TAG_ALG, alg, strlen(alg));
+    tlv_put(&req, KSV_TAG_KEY, keyref, strlen(keyref));
+    tlv_put(&req, KSV_TAG_DATA, data, data_len);
+    if (peer_ip) tlv_put_str(&req, KSV_TAG_PEER, peer_ip);
+
+    ksv_frame_t rf;
+    buf_t rpl;
+    int rc = ksv_call_app(KSV_OP_SIGN, next_reqid(), &req, &rf, &rpl);
+    free(req.p);
+    if (rc != 0) {
+        ksv_reply_err(fd, f->request_id, KSV_ETIMEOUT, "app 无响应");
+        return;
+    }
+    klog("APK 签名: alg=%s key=%s -> opcode=%u status=%u", alg, keyref, rf.opcode, rf.status);
+    if (rf.opcode != KSV_OP_SIGN_OK && rf.opcode != KSV_OP_ERR) {
+        ksv_reply_err(fd, f->request_id, KSV_EINTERNAL, "app 回了意外的 opcode");
+    } else {
+        ksv_write_frame(fd, rf.opcode, rf.status, f->request_id, rpl.p, rpl.len);
+    }
+    free(rpl.p);
+}
+
+/** CERT：取公钥证书链，不碰私钥、不弹指纹 */
+static void ksv_do_cert(int fd, const ksv_frame_t *f, const buf_t *pl, const char *peer_ip) {
+    char keyref[160] = {0};
+    if (!tlv_copy_str(pl, KSV_TAG_KEY, keyref, sizeof keyref)) {
+        ksv_reply_err(fd, f->request_id, KSV_EBADREQ, "缺少 key");
+        return;
+    }
+
+    buf_t req;
+    buf_init(&req);
+    tlv_put(&req, KSV_TAG_KEY, keyref, strlen(keyref));
+    if (peer_ip) tlv_put_str(&req, KSV_TAG_PEER, peer_ip);
+
+    ksv_frame_t rf;
+    buf_t rpl;
+    int rc = ksv_call_app(KSV_OP_CERT, next_reqid(), &req, &rf, &rpl);
+    free(req.p);
+    if (rc != 0) {
+        ksv_reply_err(fd, f->request_id, KSV_ETIMEOUT, "app 无响应");
+        return;
+    }
+    klog("证书查询: key=%s -> opcode=%u status=%u", keyref, rf.opcode, rf.status);
+    if (rf.opcode != KSV_OP_CERT_OK && rf.opcode != KSV_OP_ERR) {
+        ksv_reply_err(fd, f->request_id, KSV_EINTERNAL, "app 回了意外的 opcode");
+    } else {
+        ksv_write_frame(fd, rf.opcode, rf.status, f->request_id, rpl.p, rpl.len);
+    }
+    free(rpl.p);
+}
+
+/** KSV 帧通道主循环：HELLO/PING 自己回，SIGN/CERT 转给 App */
+static void handle_ksv_conn(int fd, const char *peer_ip, const unsigned char *first4) {
+    const unsigned char *magic = first4;
+    for (;;) {
+        ksv_frame_t f;
+        buf_t pl;
+        int rc = ksv_read_frame(fd, magic, &f, &pl);
+        magic = NULL;
+        if (rc == -2) {
+            ksv_reply_err(fd, 0, KSV_EVERSION, "协议版本不支持");
+            free(pl.p);
+            break;
+        }
+        if (rc != 0) {
+            free(pl.p);
+            break;
+        }
+        switch (f.opcode) {
+            case KSV_OP_HELLO:
+            case KSV_OP_PING: {
+                buf_t b;
+                buf_init(&b);
+                tlv_put_str(&b, KSV_TAG_CLIENT, KSV_AGENT_VERSION);
+                tlv_put_u8(&b, KSV_TAG_SCOPE, KSV_SCOPE_SSH | KSV_SCOPE_APK);
+                ksv_write_frame(fd,
+                                f.opcode == KSV_OP_HELLO ? KSV_OP_HELLO_OK : KSV_OP_PING_OK,
+                                KSV_OK, f.request_id, b.p, b.len);
+                free(b.p);
+                break;
+            }
+            case KSV_OP_SIGN:
+                ksv_do_sign(fd, &f, &pl, peer_ip);
+                break;
+            case KSV_OP_CERT:
+                ksv_do_cert(fd, &f, &pl, peer_ip);
+                break;
+            case KSV_OP_BYE:
+                free(pl.p);
+                return;
+            default:
+                ksv_reply_err(fd, f.request_id, KSV_EOPNOTSUPP, "未知 opcode");
+                break;
+        }
+        free(pl.p);
+    }
 }
 
 // ---------------------------------------------------------------- 连接处理
@@ -411,35 +941,16 @@ typedef struct {
     size_t bind_sig_len;
 } conn_ctx_t;
 
-static void handle_conn(int fd, const char *peer_ip) {
-    /* PC 侧包装脚本会把目标主机通过一行前缀送进来：KSV_TARGET <host>\n
-     * 这是"服务器 IP 从哪来"的唯一来源（agent 协议本身不带目标地址）。 */
-    char target[128];
-    target[0] = 0;
-    {
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        if (poll(&pfd, 1, 500) > 0) {
-            char peek[16];
-            ssize_t pn = recv(fd, peek, sizeof peek, MSG_PEEK);
-            if (pn >= 11 && memcmp(peek, "KSV_TARGET ", 11) == 0) {
-                char line[160];
-                ssize_t got = 0;
-                while (got < (ssize_t) sizeof line - 1) {
-                    char c;
-                    if (read(fd, &c, 1) != 1) break;
-                    if (c == '\n') break;
-                    line[got++] = c;
-                }
-                line[got] = 0;
-                if (got > 11) snprintf(target, sizeof target, "%s", line + 11);
-            }
-        }
-    }
-    if (target[0]) logf("target=%s (from %s)", target, peer_ip);
+/** SSH agent 协议循环。first_hdr 是连接首 4 字节（包长），已经读过了。 */
+static void handle_ssh_conn(int fd, const char *peer_ip, const unsigned char *first_hdr) {
     conn_ctx_t ctx = {0};
     buf_t pkt;
     buf_init(&pkt);
-    while (read_packet(fd, &pkt) == 0) {
+    int first = 1;
+    for (;;) {
+        int rc = first ? read_packet_hdr(fd, first_hdr, &pkt) : read_packet(fd, &pkt);
+        first = 0;
+        if (rc != 0) break;
         unsigned type = pkt.p[0];
         buf_t resp;
         buf_init(&resp);
@@ -476,7 +987,7 @@ static void handle_conn(int fd, const char *peer_ip) {
                         ctx.session_id_len = slen;
                         ctx.bind_sig = nsig;
                         ctx.bind_sig_len = siglen2;
-                        logf("session-bind: hostkey %zuB sid %zuB sig %zuB (from %s)",
+                        klog("session-bind: hostkey %zuB sid %zuB sig %zuB (from %s)",
                              hlen, slen, siglen2, peer_ip);
                         buf_put(&resp, (unsigned char[]) {SSH_AGENT_SUCCESS}, 1);
                     } else {
@@ -492,7 +1003,7 @@ static void handle_conn(int fd, const char *peer_ip) {
                 buf_string(&resp, "query", 5);
                 buf_string(&resp, kExt, sizeof kExt - 1);
             } else {
-                logf("unsupported extension %.*s", (int) nlen, name);
+                klog("unsupported extension %.*s", (int) nlen, name);
                 buf_put(&resp, (unsigned char[]) {SSH_AGENT_EXTENSION_FAILURE}, 1);
             }
 
@@ -522,7 +1033,7 @@ static void handle_conn(int fd, const char *peer_ip) {
             buf_u32(&resp, count);
             if (list.len) buf_put(&resp, list.p, list.len);
             free(list.p);
-            logf("identities -> %u key(s)", count);
+            klog("identities -> %u key(s)", count);
 
         } else if (type == SSH2_AGENTC_SIGN_REQUEST) {
             size_t pos = 1;
@@ -539,22 +1050,19 @@ static void handle_conn(int fd, const char *peer_ip) {
                     const unsigned char *kt = NULL;
                     size_t ktl = 0;
                     if (read_string(keyblob, keylen, &p2, &kt, &ktl) == 0)
-                        logf("sign req keytype=%.*s blob_len=%zu", (int) ktl, kt, keylen);
+                        klog("sign req keytype=%.*s blob_len=%zu", (int) ktl, kt, keylen);
                 }
-                char *key_b64 = b64_encode(keyblob, keylen);
                 size_t siglen = 0;
-                unsigned char *sig = key_b64
-                        ? ask_app_sign(key_b64, data, datalen, peer_ip,
+                unsigned char *sig = ask_app_sign(keyblob, keylen, data, datalen, peer_ip,
                                    ctx.hostkey, ctx.hostkey_len,
                                    ctx.session_id, ctx.session_id_len,
                                    ctx.bind_sig, ctx.bind_sig_len,
-                                   target, &siglen) : NULL;
-                free(key_b64);
+                                   &siglen);
                 if (sig) {
                     buf_put(&resp, (unsigned char[]) {SSH2_AGENT_SIGN_RESPONSE}, 1);
                     buf_string(&resp, sig, siglen);
                     free(sig);
-                    logf("signed %zu bytes", datalen);
+                    klog("signed %zu bytes", datalen);
                 } else {
                     buf_put(&resp, (unsigned char[]) {SSH_AGENT_FAILURE}, 1);
                 }
@@ -562,7 +1070,7 @@ static void handle_conn(int fd, const char *peer_ip) {
 
         } else {
             buf_put(&resp, (unsigned char[]) {SSH_AGENT_FAILURE}, 1);
-            logf("unsupported msg %u", type);
+            klog("unsupported msg %u", type);
         }
 
         if (write_packet(fd, &resp) < 0) {
@@ -577,6 +1085,25 @@ static void handle_conn(int fd, const char *peer_ip) {
     free(ctx.hostkey);
     free(ctx.session_id);
     free(ctx.bind_sig);
+}
+
+/**
+ * 连接入口：只读 4 字节判断走哪套协议。
+ * KSV 魔数是 0x4B535601，远超 SSH agent 的包长上限 0x00100000，
+ * 两种协议不可能互相误判——不需要 poll、不需要 peek、不需要超时。
+ */
+static void handle_conn(int fd, const char *peer_ip) {
+    unsigned char hdr[4];
+    if (read_full(fd, hdr, 4) != 0) return;
+    if (hdr[0] == KSV_MAGIC0 && hdr[1] == KSV_MAGIC1 && hdr[2] == KSV_MAGIC2) {
+        if (hdr[3] != KSV_VERSION) {
+            ksv_reply_err(fd, 0, KSV_EVERSION, "协议版本不支持");
+            return;
+        }
+        handle_ksv_conn(fd, peer_ip, hdr);
+        return;
+    }
+    handle_ssh_conn(fd, peer_ip, hdr);
 }
 
 // ---------------------------------------------------------------- UDP 发现
@@ -755,7 +1282,7 @@ static int guard_restore_name(sock_guard_t *g) {
 
     int ok = -1;
     if (found[0] && renameat(dirfd(d), found, dirfd(d), g->base) == 0) {
-        logf("socket 被改名为 %s，已改回 %s", found, g->base);
+        klog("socket 被改名为 %s，已改回 %s", found, g->base);
         ok = 0;
     }
     closedir(d);
@@ -790,8 +1317,8 @@ static void guard_repair(sock_guard_t *g) {
         return;                         // 目录不在，没地方放，跳过
 
     if (guard_restore_name(g) == 0) return;
-    if (guard_bind(g) == 0) logf("unix socket %s 不见了，已重新监听", g->path);
-    else logf("重建 unix socket %s 失败: %s", g->path, strerror(errno));
+    if (guard_bind(g) == 0) klog("unix socket %s 不见了，已重新监听", g->path);
+    else klog("重建 unix socket %s 失败: %s", g->path, strerror(errno));
 }
 
 /** 初次建 socket + 装 watch。bind 失败才算致命（和原来的行为一致）。 */
@@ -806,7 +1333,7 @@ static int guard_start(sock_guard_t *g, const char *path) {
     }
     if (guard_bind(g) != 0) return -1;
     if (guard_watch(g) != 0)
-        logf("inotify 监视 %s 装不上（%s），socket 被删不会自动恢复",
+        klog("inotify 监视 %s 装不上（%s），socket 被删不会自动恢复",
              g->dir, strerror(errno));
     return 0;
 }
@@ -928,7 +1455,7 @@ int main(int argc, char **argv) {
             char *end = NULL;
             long v = strtol(argv[i], &end, 10);
             if (!end || *end || v <= 0 || v > 65535) {
-                logf("端口无效: %s", argv[i]);
+                klog("端口无效: %s", argv[i]);
                 return 1;
             }
             want_port = (int) v;
@@ -962,7 +1489,7 @@ int main(int argc, char **argv) {
     if (sock_path) {
         pid_t owner = 0;
         if (socket_alive(sock_path, &owner)) {
-            logf("已有实例在运行（%s，pid=%d），退出", sock_path, (int) owner);
+            klog("已有实例在运行（%s，pid=%d），退出", sock_path, (int) owner);
             return 0;
         }
     }
@@ -970,7 +1497,7 @@ int main(int argc, char **argv) {
     int lfd = make_tcp_listener(want_port);
     if (lfd < 0) {
         // 端口被占就退避：让内核随机挑一个，UDP 发现会把真实端口报出去
-        logf("TCP %d 绑定失败（%s），退避到随机端口", want_port, strerror(errno));
+        klog("TCP %d 绑定失败（%s），退避到随机端口", want_port, strerror(errno));
         lfd = make_tcp_listener(0);
         if (lfd < 0) { perror("bind"); return 1; }
     }
@@ -981,7 +1508,7 @@ int main(int argc, char **argv) {
             g_listen_port = ntohs(got.sin_port);
         }
     }
-    logf("ksv-agent listening on 0.0.0.0:%d", g_listen_port);
+    klog("ksv-agent listening on 0.0.0.0:%d", g_listen_port);
 
     int sfd = -1;
     sock_guard_t guard;
@@ -989,26 +1516,26 @@ int main(int argc, char **argv) {
     memset(&guard, 0, sizeof guard);
     if (sock_path && sock_lock) {
         if (guard_start(&guard, sock_path) != 0) {
-            logf("unix socket %s 监听失败: %s", sock_path, strerror(errno));
+            klog("unix socket %s 监听失败: %s", sock_path, strerror(errno));
             close(lfd);
             return 1;
         }
         has_guard = 1;
         sfd = guard.sfd;
-        logf("unix socket: %s（本机 openssh 可 export SSH_AUTH_SOCK=%s，已加锁）",
+        klog("unix socket: %s（本机 openssh 可 export SSH_AUTH_SOCK=%s，已加锁）",
              sock_path, sock_path);
     } else if (sock_path) {
         sfd = setup_unix_listener(sock_path);
         if (sfd < 0) {
-            logf("unix socket %s 监听失败: %s", sock_path, strerror(errno));
+            klog("unix socket %s 监听失败: %s", sock_path, strerror(errno));
             close(lfd);
             return 1;
         }
-        logf("unix socket: %s（本机 openssh 可 export SSH_AUTH_SOCK=%s）", sock_path, sock_path);
+        klog("unix socket: %s（本机 openssh 可 export SSH_AUTH_SOCK=%s）", sock_path, sock_path);
     }
 
     int dfd = setup_discovery();
-    if (dfd >= 0) logf("UDP 发现在 %d 上待命", DISCOVERY_PORT);
+    if (dfd >= 0) klog("UDP 发现在 %d 上待命", DISCOVERY_PORT);
 
     for (;;) {
         if (has_guard) sfd = guard.sfd;

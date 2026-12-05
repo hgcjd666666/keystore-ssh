@@ -101,6 +101,7 @@ data class KeyVm(
     val comment: String,
     val fingerprint: String,
     val pubLine: String,
+    val type: String = KeyVault.TYPE_SSH,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -117,8 +118,8 @@ fun App(activity: Activity) {
     suspend fun refresh() {
         val app = ctx.applicationContext
         withContext(Dispatchers.IO) {
-            keys = SshKeyVault.listEntries(app).map {
-                KeyVm(it.id, it.comment, it.fingerprint(), it.pubLine)
+            keys = KeyVault.listEntries(app).map {
+                KeyVm(it.id, it.label, it.fingerprint(), it.pubLine, it.type)
             }
         }
         logs = AgentLog.snapshot()
@@ -148,10 +149,10 @@ fun App(activity: Activity) {
             busy = true
             try {
                 val res = withContext(Dispatchers.IO) {
-                    SshKeyVault.ensureKek(true, true)
+                    KeyVault.ensureKek(KeyVault.KEK_CURRENT, true)
                     SshKeyGen.generate(comment, SecureRandom())
                 }
-                val pubBlob = SshKeyVault.unb64(res.publicLine.split(" ")[1])
+                val pubBlob = KeyVault.unb64(res.publicLine.split(" ")[1])
                 val ok = saveKey(activity, res.privatePem, res.publicLine, pubBlob, comment)
                 AgentLog.add("UI", if (ok) "已生成 $comment (${res.algo})" else "生成取消")
                 if (ok) toast(activity.getString(R.string.toast_saved, comment))
@@ -174,10 +175,10 @@ fun App(activity: Activity) {
                     java.util.Arrays.fill(seed, 0)
                     val blob = OpenSshKey.parsePublicBlob(pem)
                     val c = OpenSshKey.parseComment(pem).ifEmpty { "imported" }
-                    Triple(blob, c, "ssh-ed25519 ${SshKeyVault.b64(blob)} $c")
+                    Triple(blob, c, "ssh-ed25519 ${KeyVault.b64(blob)} $c")
                 }
                 val (blob, comment, pubLine) = parsed
-                val exists = withContext(Dispatchers.IO) { SshKeyVault.findByBlob(ctx, blob) != null }
+                val exists = withContext(Dispatchers.IO) { KeyVault.findByBlob(ctx, blob) != null }
                 if (exists) {
                     AgentLog.add("UI", "导入跳过：公钥已存在")
                     toast(activity.getString(R.string.toast_import_exists))
@@ -196,9 +197,44 @@ fun App(activity: Activity) {
         }
     }
 
+    fun importApk(keyText: String, certText: String) {
+        scope.launch {
+            busy = true
+            try {
+                val info = withContext(Dispatchers.IO) {
+                    val key = ApkKey.parsePrivateKey(decodePasted(keyText))
+                    val chain = ApkKey.parseChain(decodePasted(certText))
+                    if (chain.isEmpty()) throw IllegalArgumentException("证书链为空")
+                    val algCheck = ApkKey.sigAlgFor(key)
+                    val probe = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                    if (!ApkKey.verify(chain[0].publicKey, algCheck, probe, ApkKey.sign(key, algCheck, probe))) {
+                        throw IllegalArgumentException("私钥与证书不匹配")
+                    }
+                    val pem = "-----BEGIN PRIVATE KEY-----\n" +
+                        java.util.Base64.getEncoder().encodeToString(key.encoded) +
+                        "\n-----END PRIVATE KEY-----\n"
+                    Triple(pem, ApkKey.subjectOf(chain[0]), Pair(ApkKey.sigAlgFor(key), chain))
+                }
+                val keyPem = info.first
+                val label = info.second
+                val alg = info.third.first
+                val chain = info.third.second
+                val ok = saveApkKey(activity, keyPem, label, alg, chain)
+                AgentLog.add("UI", if (ok) "已导入 APK 证书 $label ($alg)" else "导入取消")
+                if (ok) toast("已保存 APK 证书: $label")
+                if (ok) refresh()
+            } catch (t: Throwable) {
+                AgentLog.add("UI", "import apk failed: $t")
+                toast("导入失败: " + t.message)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     fun delete(key: KeyVm) {
         scope.launch {
-            withContext(Dispatchers.IO) { SshKeyVault.removeEntry(ctx, key.id) }
+            withContext(Dispatchers.IO) { KeyVault.removeEntry(ctx, key.id) }
             AgentLog.add("UI", "已删除 ${key.comment.ifEmpty { key.id }}")
             toast(activity.getString(R.string.toast_deleted))
             refresh()
@@ -235,6 +271,7 @@ fun App(activity: Activity) {
                 busy = busy,
                 onGenerate = ::generate,
                 onImport = ::import,
+                onImportApk = ::importApk,
                 onCopy = ::copyPublic,
                 onDelete = ::delete,
             )
@@ -252,11 +289,13 @@ private fun KeysScreen(
     busy: Boolean,
     onGenerate: (String) -> Unit,
     onImport: (String) -> Unit,
+    onImportApk: (String, String) -> Unit,
     onCopy: (KeyVm) -> Unit,
     onDelete: (KeyVm) -> Unit,
 ) {
     var showGen by remember { mutableStateOf(false) }
     var showImp by remember { mutableStateOf(false) }
+    var showImpApk by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<KeyVm?>(null) }
 
     LazyColumn(
@@ -302,6 +341,15 @@ private fun KeysScreen(
                     Spacer(Modifier.width(6.dp))
                     Text("导入私钥")
                 }
+                FilledTonalButton(
+                    onClick = { showImpApk = true },
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Filled.Key, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("APK 证书")
+                }
             }
         }
 
@@ -333,6 +381,9 @@ private fun KeysScreen(
     }
     if (showImp) {
         ImportDialog({ showImp = false }) { pem -> showImp = false; onImport(pem) }
+    }
+    if (showImpApk) {
+        ImportApkDialog({ showImpApk = false }) { k, c -> showImpApk = false; onImportApk(k, c) }
     }
     pendingDelete?.let { k ->
         AlertDialog(
@@ -372,7 +423,7 @@ private fun KeyCard(key: KeyVm, onCopy: () -> Unit, onDelete: () -> Unit) {
             Spacer(Modifier.height(4.dp))
             SelectionContainer {
                 Text(
-                    key.pubLine,
+                    if (key.type == KeyVault.TYPE_APK) "APK 签名证书 · " + key.fingerprint else key.pubLine,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -495,6 +546,60 @@ private fun ImportDialog(onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     )
 }
 
+// ---------------------------------------------------------------- APK 证书
+
+@Composable
+private fun ImportApkDialog(onDismiss: () -> Unit, onConfirm: (String, String) -> Unit) {
+    var keyPem by remember { mutableStateOf("") }
+    var certPem by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("导入 APK 签名证书") },
+        text = {
+            Column {
+                Text(
+                    "私钥粘 PKCS#8（PEM 或裸 base64 都行），证书粘 X.509（PEM 或 base64），可带证书链",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = keyPem,
+                    onValueChange = { keyPem = it },
+                    label = { Text("私钥 (PKCS#8 / base64)") },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = certPem,
+                    onValueChange = { certPem = it },
+                    label = { Text("证书链 (PEM / base64)") },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { onConfirm(keyPem.trim(), certPem.trim()) }) { Text("导入") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+/**
+ * 粘贴内容可能是 PEM（带 BEGIN 头），也可能是裸 base64（platform.pk8 常见形式）。
+ * PEM 原样返回字节，裸 base64 解成 DER。
+ */
+private fun decodePasted(text: String): ByteArray {
+    val t = text.trim()
+    if (t.isEmpty()) throw IllegalArgumentException("内容为空")
+    if (t.contains("-----BEGIN")) return t.toByteArray(Charsets.UTF_8)
+    return java.util.Base64.getDecoder().decode(t.replace(Regex("\\s"), ""))
+}
+
 // ---------------------------------------------------------------- 工具
 
 /** 指纹认证 → 返回已授权的 Cipher；取消/失败返回 null */
@@ -539,8 +644,8 @@ private suspend fun saveKey(
 ): Boolean {
     return try {
         val prepared = withContext(Dispatchers.IO) {
-            SshKeyVault.ensureKek(true, true)
-            SshKeyVault.prepareSeal()
+            KeyVault.ensureKek(KeyVault.KEK_CURRENT, true)
+            KeyVault.prepareSeal(KeyVault.KEK_CURRENT)
         }
         val cipher = if (prepared.alreadyAuthorized) {
             prepared.cipher
@@ -550,8 +655,16 @@ private suspend fun saveKey(
             } ?: return false
         }
         withContext(Dispatchers.IO) {
-            val sealed = SshKeyVault.seal(cipher, pem.toByteArray(Charsets.UTF_8))
-            SshKeyVault.addEntry(activity, comment, pubLine, pubBlob, sealed)
+            val sealed = KeyVault.seal(cipher, pem.toByteArray(Charsets.UTF_8))
+            val entry = KeyVault.Entry()
+            entry.type = KeyVault.TYPE_SSH
+            entry.label = comment
+            entry.sigAlg = "ssh-ed25519"
+            entry.pubLine = pubLine
+            entry.pubBlobB64 = KeyVault.b64(pubBlob)
+            entry.sealed = sealed
+            entry.kek = KeyVault.KEK_CURRENT
+            KeyVault.addEntry(activity, entry)
             AgentLog.add("UI", "已加密保存 $comment (${sealed.totalBytes()}B)")
         }
         true
@@ -560,3 +673,42 @@ private suspend fun saveKey(
         false
     }
 }
+/** 指纹通过后把 APK 签名私钥加密存入 Keystore；任何一步失败返回 false */
+private suspend fun saveApkKey(
+    activity: Activity,
+    pem: String,
+    label: String,
+    alg: String,
+    chain: List<java.security.cert.X509Certificate>,
+): Boolean {
+    return try {
+        val prepared = withContext(Dispatchers.IO) {
+            KeyVault.ensureKek(KeyVault.KEK_CURRENT, true)
+            KeyVault.prepareSeal(KeyVault.KEK_CURRENT)
+        }
+        val cipher = if (prepared.alreadyAuthorized) {
+            prepared.cipher
+        } else {
+            withContext(Dispatchers.Main) {
+                awaitBiometric(activity, "加密保存 APK 签名密钥: $label", prepared.cipher)
+            } ?: return false
+        }
+        withContext(Dispatchers.IO) {
+            val sealed = KeyVault.seal(cipher, pem.toByteArray(Charsets.UTF_8))
+            val e = KeyVault.Entry()
+            e.type = KeyVault.TYPE_APK
+            e.label = label
+            e.sigAlg = alg
+            e.certB64 = chain.joinToString("\n") { KeyVault.b64(it.encoded) }
+            e.sealed = sealed
+            e.kek = KeyVault.KEK_CURRENT
+            KeyVault.addEntry(activity, e)
+            AgentLog.add("UI", "已加密保存 APK 证书 $label ($alg, ${sealed.totalBytes()}B)")
+        }
+        true
+    } catch (t: Throwable) {
+        AgentLog.add("UI", "saveApkKey failed: $t")
+        false
+    }
+}
+

@@ -5,17 +5,19 @@
 ## 结构
 
 ```
-电脑                                    手机
-────                                    ────
-ssh ──> ~/.ssh/phone-agent.sock         KeystoreSSH app（Keystore + 指纹）
-              │                                ▲
-        phone-agent.py（PC 侧桥接）             │ 一次性回传 socket
-              │ TCP 7022                      │
-              └──────────> ksv-agent ─────────┘
-                           （root，模块开机自启）
+电脑                                     手机
+────                                     ────
+ssh ──> phone-agent.py ─┐
+                        ├── TCP 7022 ──> ksv-agent（root，模块开机自启）
+KsvApkSigner ───────────┘                     │
+                                              │ am start + 回传 socket
+                                              ▼
+                                       KeystoreSSH app（Keystore + 指纹）
 ```
 
-- `ksv-agent` 只跑 ssh-agent 协议，私钥碰不到，它负责在需要签名时把 app 拉起来
+- `ksv-agent` 跑两套协议：OpenSSH 的 agent 协议（给 ssh 用）和 KSV 帧协议（给 APK 签名、取证书用）。
+  两套都碰不到私钥——需要签名时它把 app 拉起来，让 app 自己解
+- 两条通道的报文格式见 [PROTOCOL.md](PROTOCOL.md)
 - app 用 `BiometricPrompt` 进行生物识别，授权后去用私钥签名
 - 签名前会用 hostbound 里的 hostkey 校验服务器身份，对不上就拒绝，防止中间人攻击
 
@@ -23,11 +25,11 @@ ssh ──> ~/.ssh/phone-agent.sock         KeystoreSSH app（Keystore + 指纹�
 
 ### 1. 手机装 app
 
-`keystore-ssh-v0.2.apk`，打开后生成一把密钥，或者粘贴已有的 OpenSSH Ed25519 私钥导入
+`keystore-ssh-v0.3.apk`，打开后生成一把密钥，或者粘贴已有的 OpenSSH Ed25519 私钥导入
 
 ### 2. 手机装模块（需要 root）
 
-`keystore-ssh-v0.2.zip`，在 Magisk / KernelSU 里安装，重启
+`keystore-ssh-v0.3.zip`，在 Magisk / KernelSU 里安装，重启
 
 模块里只有一个 `ksv-agent`，重启后会在 late_start service 阶段自己起来监听 7022
 或者你也可以让ai魔改一个shell权限的守护进程（类似shizuku那种）
@@ -55,6 +57,28 @@ ssh root@你的服务器
 Host *
     IdentityAgent ~/.ssh/phone-agent.sock
 ```
+
+## APK 签名
+
+同一个 agent 兼做 APK v2 签名的转发：私钥还在手机 Keystore 里，电脑只把待签的 signed data 发过去，
+签名拿回来自己拼 v2 块。手机上先把 pk8 和证书导入进去（App 里「导入 APK 证书」）。
+
+```bash
+cd pc
+JAR=$(ls "$ANDROID_HOME"/build-tools/*/lib/apksigner.jar | tail -1)
+javac -cp "$JAR" -d out KsvProto.java KsvApkSigner.java
+
+java -cp "out:$JAR" ksv.KsvApkSigner \
+     --in 原.apk --out 签好的.apk \
+     --agent 192.168.2.2:7022 --agent-key ArmPro
+```
+
+不给 `--cert` 时先向手机要证书链——证书是公开信息，这一步不弹指纹；签名那一步才要。
+
+只做 v2：v1 明确不支持（`--min-sdk` 低于 24 直接报错），v3/v4 也不签。
+`--agent-key` 填手机上的条目 id 或 label。
+
+失败时按 status 区分原因：EDENIED 是没按指纹，ENOKEY 是 keyref 写错，ETIMEOUT 是手机没响应。
 
 ## 多把密钥
 
@@ -90,8 +114,9 @@ python3 pc/phone-agent.py discover                  # 找局域网里的手机
 ## 目录
 
 ```
-app/        Android app（Compose UI、Keystore 密钥库、签名 Activity）
-agent/      ksv-agent.c，root 侧 ssh-agent 网关（纯 C）
-pc/         phone-agent.py + install.sh，PC 侧桥接
+app/        Android app（Compose UI、Keystore 密钥库、签名 Activity、KsvFrame.kt）
+agent/      ksv-agent.c，root 侧网关：SSH agent 协议 + KSV 帧协议（纯 C）
+pc/         phone-agent.py + install.sh（SSH 桥接）、KsvApkSigner.java + KsvProto.java（APK 签名器）
 magisk/     Magisk / KernelSU 模块骨架
+PROTOCOL.md 三端通信协议（KSV 帧 v1）
 ```

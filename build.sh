@@ -56,7 +56,7 @@ build_module() {
     cp -f agent/ksv-agent "$stage/bin/ksv-agent"
 
     find "$stage" -type f -exec chmod 0644 {} +
-    chmod 0755 "$stage/service.sh" "$stage/customize.sh" \
+    chmod 0755 "$stage/service.sh" "$stage/customize.sh" "$stage/hotinstall.sh" \
                "$stage/META-INF/com/google/android/update-binary" \
                "$stage/bin/ksv-agent"
 
