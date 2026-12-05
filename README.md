@@ -64,13 +64,19 @@ Host *
 签名拿回来自己拼 v2 块。手机上先把 pk8 和证书导入进去（App 里「导入 APK 证书」）。
 
 ```bash
+# 用打好的可执行 jar（apksig 已经塞进去了，单文件即可跑）
+java -jar dist/ksv-signer.jar \
+     --in 原.apk --out 签好的.apk \
+     --agent 192.168.2.2:7022 --agent-key ArmPro
+```
+
+想自己编译：
+
+```bash
 cd pc
 JAR=$(ls "$ANDROID_HOME"/build-tools/*/lib/apksigner.jar | tail -1)
 javac -cp "$JAR" -d out KsvProto.java KsvApkSigner.java
-
-java -cp "out:$JAR" ksv.KsvApkSigner \
-     --in 原.apk --out 签好的.apk \
-     --agent 192.168.2.2:7022 --agent-key ArmPro
+java -cp "out:$JAR" ksv.KsvApkSigner --in 原.apk --out 签好的.apk --agent 192.168.2.2:7022 --agent-key ArmPro
 ```
 
 不给 `--cert` 时先向手机要证书链——证书是公开信息，这一步不弹指纹；签名那一步才要。
