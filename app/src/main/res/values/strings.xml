@@ -50,8 +50,11 @@
     <string name="toast_import_failed">导入失败: %1$s</string>
 
     <!-- 签名活动 -->
-    <string name="sign_title">SSH认证请求</string>
-    <string name="sign_subtitle_fmt">%1$s 请求使用证书%2$s</string>
+    <string name="sign_title">SSH 认证请求</string>
+    <string name="sign_title_apk">APK 签名请求</string>
+    <string name="sign_subtitle_ssh">%1$s 请求使用密钥 %2$s</string>
+    <string name="sign_subtitle_apk">%1$s 请求使用证书 %2$s</string>
+    <string name="sign_desc_apk_cert">证书哈希 %1$s</string>
     <string name="sign_desc_server_fp">服务器指纹 %1$s</string>
     <string name="sign_refused_server">已拒绝：无法确认服务器身份</string>
     <string name="sign_deny">拒绝</string>

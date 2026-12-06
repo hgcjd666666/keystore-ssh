@@ -187,7 +187,7 @@ class SignActivity : Activity() {
         }
 
         val subtitle = if (!peer.isNullOrEmpty())
-            getString(R.string.sign_subtitle_fmt, peer, entry.displayLabel()) else null
+            getString(R.string.sign_subtitle_ssh, peer, entry.displayLabel()) else null
         val desc = getString(R.string.sign_desc_server_fp, hostFp ?: "null")
 
         promptAndDo(p, desc, subtitle) { cipher ->
@@ -236,9 +236,10 @@ class SignActivity : Activity() {
         val p = KeyVault.prepareOpen(entry.sealed!!, entry.kek)
         val peer = f.str(KsvFrame.TAG_PEER)
         val subtitle = if (!peer.isNullOrEmpty())
-            getString(R.string.sign_subtitle_fmt, peer, entry.displayLabel()) else null
+            getString(R.string.sign_subtitle_apk, peer, entry.displayLabel()) else null
+        val desc = getString(R.string.sign_desc_apk_cert, entry.fingerprint())
 
-        promptAndDo(p, "APK 签名: " + alg, subtitle) { cipher ->
+        promptAndDo(p, desc, subtitle, getString(R.string.sign_title_apk)) { cipher ->
             doSignApk(cipher, entry, alg, data)
         }
     }
@@ -263,6 +264,7 @@ class SignActivity : Activity() {
     // ---------------------------------------------------------------- 指纹
 
     private fun promptAndDo(p: KeyVault.Prepared, desc: CharSequence, subtitle: CharSequence?,
+                            title: CharSequence = getString(R.string.sign_title),
                             onOk: (Cipher) -> Unit) {
         if (p.alreadyAuthorized) {
             try {
@@ -284,7 +286,7 @@ class SignActivity : Activity() {
 
         val ex = mainExecutor
         val pb = BiometricPrompt.Builder(this)
-            .setTitle(getString(R.string.sign_title))
+            .setTitle(title)
             .setDescription(desc)
         if (subtitle != null) pb.setSubtitle(subtitle)
         val prompt = pb
