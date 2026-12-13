@@ -1,18 +1,21 @@
 package com.dsh.keystore
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
-import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -43,8 +46,14 @@ object KeyVault {
     const val KEK_CURRENT = "vault_kek_v3"
 
     private const val TRANSFORM = "AES/GCM/NoPadding"
-    private const val PREF = "ssh_vault"
+    private const val PREF = "keys"
     private const val KEY_ENTRIES = "key_entries"
+    private const val ENTRY_PREFIX = "entry_"
+    private const val STORAGE_VERSION_KEY = "vault_storage_version"
+    private const val STORAGE_VERSION = 2
+    private val storageLock = ReentrantReadWriteLock()
+    // commit(false) may already have changed the in-memory marker. Fail closed until reset/restart.
+    private var storageCommitFailed = false
     private const val LEGACY_BLOB = "sealed_blob"
     private const val LEGACY_PUB = "pub_line"
     private const val LEGACY_PUB_BLOB = "pub_blob"
@@ -77,7 +86,7 @@ object KeyVault {
 
         /**
          * 界面展示用的指纹，不参与匹配。
-         * SSH 用 OpenSSH 的 SHA256:base64url，能和 ssh-keygen -lf 对上；
+         * SSH 用 OpenSSH 的 SHA256:base64（无 padding），能和 ssh-keygen -lf 对上；
          * APK 用 apksigner --print-certs 那种小写 hex，能和发布流程里看到的对上。
          */
         fun fingerprint(): String = try {
@@ -87,8 +96,6 @@ object KeyVault {
                 hexLower(d)
             } else {
                 "SHA256:" + Base64.encodeToString(d, Base64.NO_WRAP or Base64.NO_PADDING)
-                    .replace(String(charArrayOf(43.toChar())), "-")
-                    .replace("/", "_")
             }
         } catch (t: Throwable) {
             "?"
@@ -311,62 +318,56 @@ object KeyVault {
 
     @JvmStatic
     fun listEntries(ctx: Context): List<Entry> {
-        val out = ArrayList<Entry>()
-        val raw = prefs(ctx).getString(KEY_ENTRIES, null)
-        if (raw == null) {
-            val migrated = migrateLegacy(ctx)
-            if (migrated != null) out.add(migrated)
-            return out
-        }
-        try {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val e = Entry()
-                e.id = o.getString("id")
-                e.type = o.optString("type", TYPE_SSH)
-                e.label = o.optString("label", o.optString("comment", ""))
-                e.sigAlg = o.optString("sigAlg", if (e.type == TYPE_SSH) "ssh-ed25519" else "")
-                e.pubLine = o.optString("pubLine", "")
-                e.pubBlobB64 = o.optString("pubBlob", "")
-                e.certB64 = o.optString("cert", "")
-                e.kek = o.optString("kek", KEK_LEGACY)
-                e.sealed = Sealed(unb64(o.getString("iv")), unb64(o.getString("ct")))
-                out.add(e)
+        return withStorage(ctx) { p ->
+            // SharedPreferences returns a snapshot; never read/modify/write a shared index.
+            val snapshot = p.all
+            snapshot.entries.mapNotNull { (key, value) ->
+                if (key.startsWith(ENTRY_PREFIX)) readEntry(key, value) else null
             }
-        } catch (t: Throwable) {
-            AgentLog.add("Vault", "读取条目失败: " + t)
         }
-        return out
     }
 
     @JvmStatic
     fun addEntry(ctx: Context, e: Entry): String {
-        val list = listEntries(ctx).toMutableList()
-        if (e.id.isEmpty()) e.id = newId()
-        list.add(e)
-        saveAll(ctx, list)
-        return e.id
+        return withStorage(ctx) { p ->
+            // An Entry may be submitted from more than one thread before it has an id.
+            synchronized(e) {
+                if (e.id.isEmpty()) e.id = newId()
+                val raw = entryJson(e).toString()
+                check(p.edit().putString(ENTRY_PREFIX + e.id, raw).commit()) {
+                    "保存密钥元数据失败"
+                }
+                e.id
+            }
+        }
     }
 
     @JvmStatic
     fun removeEntry(ctx: Context, id: String) {
-        val list = listEntries(ctx)
-        saveAll(ctx, list.filter { it.id != id })
+        withStorage(ctx) { p ->
+            check(p.edit().remove(ENTRY_PREFIX + id).commit()) { "删除密钥元数据失败" }
+        }
     }
 
     /** 按公钥 blob 精确查找（SSH：agent 收到 SIGN_REQUEST 时用） */
     @JvmStatic
     fun findByBlob(ctx: Context, blob: ByteArray): Entry? {
         val want = b64(blob)
-        for (e in listEntries(ctx)) {
-            if (e.type == TYPE_SSH && e.pubBlobB64 == want) return e
-        }
-        return null
+        return listEntries(ctx).firstOrNull { it.type == TYPE_SSH && it.pubBlobB64 == want }
     }
 
     @JvmStatic
-    fun findById(ctx: Context, id: String): Entry? = listEntries(ctx).firstOrNull { it.id == id }
+    fun findById(ctx: Context, id: String): Entry? {
+        return withStorage(ctx) { p ->
+            val key = ENTRY_PREFIX + id
+            try {
+                readEntry(key, p.getString(key, null))
+            } catch (e: ClassCastException) {
+                AgentLog.add("Vault", "忽略损坏条目: " + key)
+                null
+            }
+        }
+    }
 
     /** 按 label 查找（APK 签名：PC 端指名用哪把证书） */
     @JvmStatic
@@ -376,60 +377,94 @@ object KeyVault {
     @JvmStatic
     fun isEmpty(ctx: Context): Boolean = listEntries(ctx).isEmpty()
 
-    private fun saveAll(ctx: Context, list: List<Entry>) {
-        try {
-            val arr = JSONArray()
-            for (e in list) {
-                val o = JSONObject()
-                o.put("id", e.id)
-                o.put("type", e.type)
-                o.put("label", e.label)
-                o.put("sigAlg", e.sigAlg)
-                o.put("pubLine", e.pubLine)
-                o.put("pubBlob", e.pubBlobB64)
-                o.put("cert", e.certB64)
-                o.put("kek", e.kek)
-                val s = e.sealed ?: continue
-                o.put("iv", b64(s.iv))
-                o.put("ct", b64(s.ciphertext))
-                arr.put(o)
-            }
-            prefs(ctx).edit().putString(KEY_ENTRIES, arr.toString()).apply()
-        } catch (t: Throwable) {
-            throw IllegalStateException("保存密钥元数据失败: " + t)
+    private fun entryJson(e: Entry): JSONObject {
+        val s = requireNotNull(e.sealed) { "密钥缺少密文" }
+        require(e.id.isNotEmpty()) { "密钥缺少 id" }
+        return JSONObject().apply {
+            put("id", e.id)
+            put("type", e.type)
+            put("label", e.label)
+            put("sigAlg", e.sigAlg)
+            put("pubLine", e.pubLine)
+            put("pubBlob", e.pubBlobB64)
+            put("cert", e.certB64)
+            put("kek", e.kek)
+            put("iv", b64(s.iv))
+            put("ct", b64(s.ciphertext))
         }
     }
 
-    /** 旧版单密钥（sealed_blob + pub_line）迁移成一条记录 */
-    private fun migrateLegacy(ctx: Context): Entry? {
-        val blob = prefs(ctx).getString(LEGACY_BLOB, null) ?: return null
-        val pubLine = prefs(ctx).getString(LEGACY_PUB, "") ?: ""
-        val pubBlobB64 = prefs(ctx).getString(LEGACY_PUB_BLOB, "") ?: ""
-        if (pubLine.isEmpty() || pubBlobB64.isEmpty()) return null
+    private fun parseEntry(o: JSONObject): Entry = Entry().apply {
+        id = o.getString("id")
+        require(id.isNotEmpty()) { "密钥缺少 id" }
+        type = o.optString("type", TYPE_SSH)
+        label = o.optString("label", o.optString("comment", ""))
+        sigAlg = o.optString("sigAlg", if (type == TYPE_SSH) "ssh-ed25519" else "")
+        pubLine = o.optString("pubLine", "")
+        pubBlobB64 = o.optString("pubBlob", "")
+        certB64 = o.optString("cert", "")
+        kek = o.optString("kek", KEK_LEGACY)
+        val iv = unb64(o.getString("iv"))
+        val ct = unb64(o.getString("ct"))
+        require(iv.isNotEmpty() && ct.isNotEmpty()) { "密钥缺少密文" }
+        sealed = Sealed(iv, ct)
+    }
+
+    private fun readEntry(key: String, raw: Any?): Entry? {
+        if (raw == null) return null
         return try {
-            val p = blob.split("\n")
-            if (p.size != 3) return null
-            val e = Entry()
-            e.id = newId()
-            e.type = TYPE_SSH
-            e.label = commentOf(pubLine)
-            e.sigAlg = "ssh-ed25519"
-            e.pubLine = pubLine
-            e.pubBlobB64 = pubBlobB64
-            e.kek = KEK_LEGACY
-            e.sealed = Sealed(unb64(p[1]), unb64(p[2]))
-            saveAll(ctx, listOf(e))
-            prefs(ctx).edit().remove(LEGACY_BLOB).remove(LEGACY_PUB).remove(LEGACY_PUB_BLOB).apply()
-            e
-        } catch (t: Throwable) {
+            require(raw is String) { "条目不是字符串" }
+            parseEntry(JSONObject(raw)).also {
+                require(key == ENTRY_PREFIX + it.id) { "条目 id 不匹配" }
+            }
+        } catch (e: Exception) {
+            // Leave the corrupt record untouched, without hiding other independent keys.
+            AgentLog.add("Vault", "忽略损坏条目: " + key)
             null
+        }
+    }
+
+    private inline fun <T> withStorage(ctx: Context, action: (SharedPreferences) -> T): T {
+        ensureStorage(ctx)
+        return storageLock.read {
+            val p = prefs(ctx)
+            // A failed clearAll may have interleaved after ensureStorage returned.
+            check(!storageCommitFailed) { "密钥存储上次提交失败，请重启后重试或清空保险箱" }
+            action(p)
+        }
+    }
+
+    /** Initialize the independent-entry format; old records are left untouched for re-import. */
+    private fun ensureStorage(ctx: Context) {
+        val p = prefs(ctx)
+        if (storageLock.read {
+            check(!storageCommitFailed) { "密钥存储上次提交失败，请重启后重试或清空保险箱" }
+            p.getInt(STORAGE_VERSION_KEY, 0) == STORAGE_VERSION
+        }) return
+        storageLock.write {
+            check(!storageCommitFailed) { "密钥存储上次提交失败，请重启后重试或清空保险箱" }
+            if (p.getInt(STORAGE_VERSION_KEY, 0) == STORAGE_VERSION) return@write
+            storageCommitFailed = true
+            check(p.edit().putInt(STORAGE_VERSION_KEY, STORAGE_VERSION).commit()) {
+                "密钥存储版本提交失败"
+            }
+            storageCommitFailed = false
         }
     }
 
     @JvmStatic
     fun clearAll(ctx: Context) {
-        prefs(ctx).edit().remove(KEY_ENTRIES)
-            .remove(LEGACY_BLOB).remove(LEGACY_PUB).remove(LEGACY_PUB_BLOB).apply()
+        // Also remove unused old-format fields when the user explicitly clears the vault.
+        storageLock.write {
+            val p = prefs(ctx)
+            val editor = p.edit()
+            for (key in p.all.keys) if (key.startsWith(ENTRY_PREFIX)) editor.remove(key)
+            storageCommitFailed = true
+            check(editor.remove(KEY_ENTRIES).remove(LEGACY_BLOB).remove(LEGACY_PUB)
+                .remove(LEGACY_PUB_BLOB).putInt(STORAGE_VERSION_KEY, STORAGE_VERSION)
+                .commit()) { "清空密钥元数据失败" }
+            storageCommitFailed = false
+        }
     }
 
     @JvmStatic

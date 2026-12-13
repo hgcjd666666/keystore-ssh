@@ -4,14 +4,18 @@ import com.android.apksig.ApkSigner;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.InputStream;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.AlgorithmParameters;
 import java.security.spec.AlgorithmParameterSpec;
 import java.security.KeyFactory;
@@ -35,6 +39,7 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 用官方 apksig 库给 APK 做 v2 签名，私钥操作可以转发到手机。
@@ -103,6 +108,9 @@ public final class KsvApkSigner {
                     + "(--key <pk8> | --agent host:port [--agent-key ref])");
             System.exit(1);
         }
+        Path input = Paths.get(in).toAbsolutePath();
+        Path output = Paths.get(out).toAbsolutePath();
+        rejectSameFile(input, output);
         if (agent == null && certPath == null) {
             throw new IllegalStateException("本地模式必须给 --cert");
         }
@@ -149,17 +157,62 @@ public final class KsvApkSigner {
         }
 
         ApkSigner.SignerConfig cfg = new ApkSigner.SignerConfig.Builder("ksv", key, certs).build();
-        ApkSigner signer = new ApkSigner.Builder(Collections.singletonList(cfg))
-                .setInputApk(new File(in))
-                .setOutputApk(new File(out))
-                .setMinSdkVersion(minSdk)
-                .setV1SigningEnabled(false)
-                .setV2SigningEnabled(true)
-                .setV3SigningEnabled(false)
-                .setV4SigningEnabled(false)
-                .build();
-        signer.sign();
+        // Never hand the destination to apksig: it may truncate before signing
+        // fails (including a rejected remote authorization).
+        Path temporary = createStagingFile(output);
+        try {
+            ApkSigner signer = new ApkSigner.Builder(Collections.singletonList(cfg))
+                    .setInputApk(input.toFile())
+                    .setOutputApk(temporary.toFile())
+                    .setMinSdkVersion(minSdk)
+                    .setV1SigningEnabled(false)
+                    .setV2SigningEnabled(true)
+                    .setV3SigningEnabled(false)
+                    .setV4SigningEnabled(false)
+                    .build();
+            signer.sign();
+            rejectSameFile(input, output);
+            // Fail closed if the filesystem cannot atomically replace. A
+            // non-atomic fallback could destroy the old output on move failure.
+            Files.move(temporary, output, StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception | Error failure) {
+            try {
+                Files.deleteIfExists(temporary);
+            } catch (Exception cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
         System.out.println("签名完成: " + out);
+    }
+
+    static Path createStagingFile(Path output) throws Exception {
+        Set<PosixFilePermission> permissions = PosixFilePermissions.fromString("rw-r--r--");
+        if (Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                permissions = Files.getPosixFilePermissions(output, LinkOption.NOFOLLOW_LINKS);
+            } catch (UnsupportedOperationException ignored) {
+                // Non-POSIX filesystem: retain the provider's secure defaults.
+                return Files.createTempFile(output.getParent(), "ksv-sign-", ".apk");
+            }
+        }
+        try {
+            // Set permissions at creation, before signing and atomic replacement.
+            // New outputs honor the process umask; replacements keep the old mode.
+            return Files.createTempFile(output.getParent(), "ksv-sign-", ".apk",
+                    PosixFilePermissions.asFileAttribute(permissions));
+        } catch (UnsupportedOperationException ignored) {
+            // Windows and other providers without POSIX attributes.
+            return Files.createTempFile(output.getParent(), "ksv-sign-", ".apk");
+        }
+    }
+
+    static void rejectSameFile(Path input, Path output) throws Exception {
+        if (input.equals(output) || (Files.exists(output, LinkOption.NOFOLLOW_LINKS)
+                && Files.isSameFile(input, output))) {
+            throw new IllegalArgumentException("--in 与 --out 不能是同一个文件（包括符号链接和硬链接）");
+        }
     }
 
     // ------------------------------------------------------------ 证书 / 私钥

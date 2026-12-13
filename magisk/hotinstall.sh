@@ -43,7 +43,7 @@ if [ ! -x "$MODDIR/bin/ksv-agent" ]; then
     exit 0
 fi
 
-setsid "$MODDIR/bin/ksv-agent" -s "$SOCK" -l "$LOG" --lock >/dev/null 2>&1 &
+"$MODDIR/action.sh" start >/dev/null 2>&1
 sleep 0.3
 
 NEW="$(agent_pids)"

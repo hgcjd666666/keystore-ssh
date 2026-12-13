@@ -91,6 +91,10 @@ class SignActivity : Activity() {
             fail(KsvFrame.ETOOBIG, "data " + data.size + "B")
             return
         }
+        if (isDeviceLocked()) {
+            fail(KsvFrame.ETIMEOUT, "设备已锁定，请解锁后重试")
+            return
+        }
         when {
             scope and KsvFrame.SCOPE_SSH != 0 -> handleSsh(f, data)
             scope and KsvFrame.SCOPE_APK != 0 -> handleApk(f, data)
@@ -153,8 +157,6 @@ class SignActivity : Activity() {
         }
         AgentLog.add("Sign", "请求签名 key=" + entry.displayLabel() + " data=" + data.size + "B")
 
-        val p = KeyVault.prepareOpen(entry.sealed!!, entry.kek)
-
         // 请求方 IP 由 agent 从 TCP 对端取，PC 伪造不了（只用于显示）
         val peer = f.str(KsvFrame.TAG_PEER)
         // 服务器 host key 来自 session-bind，附带服务器对 session_id 的签名。
@@ -164,21 +166,17 @@ class SignActivity : Activity() {
         val bindSig = f.bytes(KsvFrame.TAG_BIND_SIG)
         val hostFp = hostFingerprint(hostkey)
         var hostVerified = false
-        var hostkeyBytes: ByteArray? = null
         if (hostkey != null && sid != null && bindSig != null &&
             hostkey.isNotEmpty() && sid.isNotEmpty() && bindSig.isNotEmpty()
         ) {
-            hostkeyBytes = hostkey
             hostVerified = verifyBind(hostkey, sid, bindSig)
         }
         AgentLog.add("Sign", "hostkey_fp=" + hostFp + " bind_verified=" + hostVerified)
 
-        // 第二道检查：签名数据里嵌的 hostkey（hostbound USERAUTH_REQUEST）必须与 session-bind 一致，
-        // 否则就是"拿真实服务器的绑定、签攻击者服务器的数据"混合攻击
-        val dataHostkey = extractHostkey(data)
-        val dataMatches = dataHostkey != null && hostkeyBytes != null &&
-            dataHostkey.contentEquals(hostkeyBytes)
-        AgentLog.add("Sign", "data_hostkey_match=" + dataMatches)
+        // 会话 ID、hostkey、公钥和报文结构必须与本次请求完全一致。
+        val dataMatches = sid != null && hostkey != null &&
+            SshAgentProtocol.matchesHostboundRequest(data, sid, hostkey, pubBlob)
+        AgentLog.add("Sign", "session_request_match=" + dataMatches)
 
         if (!hostVerified || !dataMatches) {
             // fail closed：确认不了服务器身份就不签。这是"拒绝执行"，不是内部错误
@@ -190,6 +188,7 @@ class SignActivity : Activity() {
             getString(R.string.sign_subtitle_ssh, peer, entry.displayLabel()) else null
         val desc = getString(R.string.sign_desc_server_fp, hostFp ?: "null")
 
+        val p = KeyVault.prepareOpen(entry.sealed!!, entry.kek)
         promptAndDo(p, desc, subtitle) { cipher ->
             doSignSsh(cipher, entry, data)
         }
@@ -308,13 +307,21 @@ class SignActivity : Activity() {
                 }
 
                 override fun onAuthenticationError(code: Int, msg: CharSequence) {
+                    // 显式取消与负按钮始终是拒绝，即使屏幕状态同时发生变化。
+                    if (code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED || code == 13) {
+                        fail(KsvFrame.EDENIED, "auth " + code + ": " + msg)
+                        return
+                    }
+                    // 锁屏或屏幕关闭导致的其它框架错误属于可重试超时。
+                    if (isDeviceLocked() || !isScreenInteractive()) {
+                        fail(KsvFrame.ETIMEOUT, "设备已锁定，请解锁后重试")
+                        return
+                    }
                     // framework 版常量名是 BIOMETRIC_ERROR_*；负按钮(13)没导出成常量
                     val status = when (code) {
-                        BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED,
                         BiometricPrompt.BIOMETRIC_ERROR_CANCELED,
                         BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT,
-                        BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT,
-                        13 -> KsvFrame.EDENIED
+                        BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT -> KsvFrame.EDENIED
                         else -> KsvFrame.EINTERNAL
                     }
                     fail(status, "auth " + code + ": " + msg)
@@ -324,6 +331,16 @@ class SignActivity : Activity() {
                     // 等用户重试
                 }
             })
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val keyguard = getSystemService(android.app.KeyguardManager::class.java)
+        return keyguard.isKeyguardLocked || keyguard.isDeviceLocked
+    }
+
+    private fun isScreenInteractive(): Boolean {
+        val power = getSystemService(android.os.PowerManager::class.java)
+        return power.isInteractive
     }
 
     private fun canAuthenticate(): Int {
@@ -339,28 +356,6 @@ class SignActivity : Activity() {
     // ---------------------------------------------------------------- SSH 身份校验
 
     /**
-     * 从签名数据（hostbound 的 SSH2_MSG_USERAUTH_REQUEST）里抽出服务器 hostkey。
-     * 结构：string session_id | byte 0x32 | string user | string service |
-     *       string method | byte sig_follows | string pkalg | string key_blob | [string hostkey]
-     */
-    private fun extractHostkey(data: ByteArray): ByteArray? {
-        return try {
-            val r = SshAgentProtocol.Reader(data, 0)
-            r.string()   // session id
-            r.u8()       // SSH2_MSG_USERAUTH_REQUEST
-            r.string()   // user
-            r.string()   // service
-            val method = String(r.string(), StandardCharsets.US_ASCII)
-            r.u8()       // sig follows
-            r.string()   // pkalg
-            r.string()   // public key blob
-            if ("publickey-hostbound-v00@openssh.com" == method) r.string() else null
-        } catch (t: Throwable) {
-            null
-        }
-    }
-
-    /**
      * 用服务器 host key 验证 session-bind 里的签名，确认 hostkey 真的来自服务器。
      * Ed25519 走 BouncyCastle，RSA 走 JCA。
      */
@@ -373,22 +368,26 @@ class SignActivity : Activity() {
             val sig = sr.string()
 
             if (SshAgentProtocol.ED25519 == keyType) {
+                if (sigAlg != SshAgentProtocol.ED25519) return false
                 val pub = hr.string()
+                if (!hr.atEnd() || !sr.atEnd()) return false
                 val pk = org.bouncycastle.crypto.params.Ed25519PublicKeyParameters(pub, 0)
                 val ver = org.bouncycastle.crypto.signers.Ed25519Signer()
                 ver.init(false, pk)
                 ver.update(sessionId, 0, sessionId.size)
                 ver.verifySignature(sig)
-            } else if (keyType.startsWith("ssh-rsa") || keyType.startsWith("rsa-sha2")) {
+            } else if (keyType == "ssh-rsa") {
                 val exp = java.math.BigInteger(1, hr.string())
                 val mod = java.math.BigInteger(1, hr.string())
+                if (!hr.atEnd() || !sr.atEnd()) return false
+                val jca = when (sigAlg) {
+                    "ssh-rsa" -> "SHA1withRSA"
+                    "rsa-sha2-256" -> "SHA256withRSA"
+                    "rsa-sha2-512" -> "SHA512withRSA"
+                    else -> return false
+                }
                 val rsa = java.security.KeyFactory.getInstance("RSA")
                     .generatePublic(java.security.spec.RSAPublicKeySpec(mod, exp))
-                val jca = when {
-                    sigAlg.contains("512") -> "SHA512withRSA"
-                    sigAlg.contains("256") -> "SHA256withRSA"
-                    else -> "SHA1withRSA"
-                }
                 val v = java.security.Signature.getInstance(jca)
                 v.initVerify(rsa)
                 v.update(sessionId)
@@ -409,7 +408,6 @@ class SignActivity : Activity() {
         return try {
             val d = java.security.MessageDigest.getInstance("SHA-256").digest(blob)
             "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(d)
-                .replace("+", "-").replace("/", "_")
         } catch (t: Throwable) {
             null
         }
@@ -442,18 +440,31 @@ class SignActivity : Activity() {
     /** 一个请求只回一帧：负按钮和 onAuthenticationError 可能都会触发 */
     private val sent = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    /** 把响应帧写回 agent 的 socket，写完 finish。网络操作不能在主线程 */
+    @Volatile private var pendingResponse: ByteArray? = null
+
+    /** 保存唯一响应并结束 Activity；socket 回传只在最终 onDestroy 后启动。 */
     private fun deliver(bytes: ByteArray) {
         if (!sent.compareAndSet(false, true)) return
+        pendingResponse = bytes
+        finish()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        // 配置变更会销毁旧实例并重建请求；只在真正 finish 的实例回传。
+        if (!isFinishing) return
+        val bytes = pendingResponse ?: return
+        pendingResponse = null
         val path = sockPath
-        Thread({
-            if (path.isNullOrEmpty()) {
-                AgentLog.add("Sign", "无回传 socket，结果丢弃")
-            } else {
-                sendViaSocket(path, bytes)
-            }
-            runOnUiThread { finish() }
-        }, "sign-reply").start()
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            Thread({
+                if (path.isNullOrEmpty()) {
+                    AgentLog.add("Sign", "无回传 socket，结果丢弃")
+                } else {
+                    sendViaSocket(path, bytes)
+                }
+            }, "sign-reply").apply { isDaemon = true }.start()
+        }
     }
 
     /**

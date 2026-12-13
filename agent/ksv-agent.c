@@ -10,9 +10,8 @@
 //
 // 私钥始终在 app 的 Keystore 里，本进程只转发协议。
 //
-// 守护化（日志文件、单实例检查）都在本程序里，
-// 路径由启动参数给出；单实例直接看 unix socket 在不在、连不连得上，
-// 不需要额外的锁文件。
+// 守护化（日志文件、单实例检查）都在本程序里；签名调用另用模块目录中的
+// 固定锁文件跨 worker 串行，锁文件保持存在以保证 flock inode 稳定。
 //
 // 编译：NDK clang -O2 -o ksv-agent ksv-agent.c
 // 运行：
@@ -39,6 +38,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <limits.h>
 #include <unistd.h>
@@ -46,8 +46,10 @@
 #define LISTEN_PORT      7022
 #define DISCOVERY_PORT   7023
 #define DISCOVER_PROBE   "KSV_DISCOVER"
-#define PREFS_PATH       "/data/data/com.dsh.keystore/shared_prefs/ssh_vault.xml"
+#define PREFS_PATH       "/data/user/0/com.dsh.keystore/shared_prefs/keys.xml"
+#ifndef AM_PATH
 #define AM_PATH          "/system/bin/am"
+#endif
 #define SIGN_COMPONENT   "com.dsh.keystore/.SignActivity"
 #define SIGN_TIMEOUT_MS  120000
 #define KSV_AGENT_VERSION "ksv-agent/0.3"
@@ -236,7 +238,7 @@ static char *read_file(const char *path) {
 }
 
 // ---------------------------------------------------------------- 公钥来源
-// app 的 shared_prefs（key_entries 里 pubBlob/comment 是明文 JSON）
+// app 的 shared_prefs（vault_storage_version=2，entry_<id> JSON 对象）
 //
 // 私钥密文（iv/ct）就在同一个 JSON 里，但它由 TEE 里的 KEK 加密，
 // 本进程既解不开也用不上；这里只取公钥。
@@ -246,84 +248,322 @@ typedef struct {
     char *pub;      // base64 公钥 blob
 } ksv_key_t;
 
+/* Minimal parsers for SharedPreferences XML and JSON; no field-order searches. */
+static int text_utf8(char *out, size_t *n, unsigned cp) {
+    if (!cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return -1;
+    if (cp < 0x80) out[(*n)++] = (char) cp;
+    else if (cp < 0x800) {
+        out[(*n)++] = (char) (0xc0 | (cp >> 6));
+        out[(*n)++] = (char) (0x80 | (cp & 63));
+    } else {
+        if (cp >= 0x10000) {
+            out[(*n)++] = (char) (0xf0 | (cp >> 18));
+            out[(*n)++] = (char) (0x80 | ((cp >> 12) & 63));
+        } else out[(*n)++] = (char) (0xe0 | (cp >> 12));
+        out[(*n)++] = (char) (0x80 | ((cp >> 6) & 63));
+        out[(*n)++] = (char) (0x80 | (cp & 63));
+    }
+    return 0;
+}
+
 static char *unescape_xml(const char *s, size_t n) {
     char *out = malloc(n + 1);
     if (!out) return NULL;
     size_t o = 0;
     for (size_t i = 0; i < n; i++) {
-        if (s[i] == '&') {
-            if (i + 6 <= n && !strncmp(s + i, "&quot;", 6)) { out[o++] = '"'; i += 5; continue; }
-            if (i + 5 <= n && !strncmp(s + i, "&amp;", 5)) { out[o++] = '&'; i += 4; continue; }
-            if (i + 4 <= n && !strncmp(s + i, "&lt;", 4)) { out[o++] = '<'; i += 3; continue; }
-            if (i + 4 <= n && !strncmp(s + i, "&gt;", 4)) { out[o++] = '>'; i += 3; continue; }
-            if (i + 6 <= n && !strncmp(s + i, "&apos;", 6)) { out[o++] = '\''; i += 5; continue; }
-        }
-        out[o++] = s[i];
+        if (s[i] != '&') { out[o++] = s[i]; continue; }
+        const char *end = memchr(s + i, ';', n - i);
+        if (!end) goto bad;
+        size_t len = (size_t) (end - (s + i)) + 1;
+        unsigned cp;
+        if (len == 6 && !memcmp(s + i, "&quot;", 6)) cp = '"';
+        else if (len == 5 && !memcmp(s + i, "&amp;", 5)) cp = '&';
+        else if (len == 4 && !memcmp(s + i, "&lt;", 4)) cp = '<';
+        else if (len == 4 && !memcmp(s + i, "&gt;", 4)) cp = '>';
+        else if (len == 6 && !memcmp(s + i, "&apos;", 6)) cp = '\'';
+        else if (len > 3 && s[i + 1] == '#') {
+            size_t j = i + 2;
+            unsigned base = 10;
+            cp = 0;
+            if (s[j] == 'x') { base = 16; j++; }
+            if (s + j == end) goto bad;
+            for (; s + j < end; j++) {
+                unsigned d = (unsigned char) s[j];
+                if (d >= '0' && d <= '9') d -= '0';
+                else if (base == 16 && d >= 'a' && d <= 'f') d = d - 'a' + 10;
+                else if (base == 16 && d >= 'A' && d <= 'F') d = d - 'A' + 10;
+                else goto bad;
+                if (cp > (0x10ffffu - d) / base) goto bad;
+                cp = cp * base + d;
+            }
+        } else goto bad;
+        if (text_utf8(out, &o, cp) != 0) goto bad;
+        i += len - 1;
     }
     out[o] = 0;
     return out;
+bad:
+    free(out);
+    return NULL;
 }
 
-/** 从 shared_prefs XML 里取出 key_entries 的值（已反转义） */
-static char *extract_prefs_entries(const char *xml) {
-    const char *p = strstr(xml, "\"key_entries\"");
-    if (!p) return NULL;
-    p = strchr(p, '>');
-    if (!p) return NULL;
-    p++;
-    const char *end = strstr(p, "</string>");
-    if (!end) return NULL;
-    return unescape_xml(p, (size_t) (end - p));
+static void json_ws(const char **p) {
+    while (**p == ' ' || **p == '\n' || **p == '\r' || **p == '\t') (*p)++;
 }
 
-/** 解析 key_entries：[{"id":..,"type":"ssh"|"apk","label":..,"pubLine":..,"pubBlob":..,"iv":..,"ct":..}] */
-static int parse_entries_json(const char *json, ksv_key_t **out) {
-    int cap = 16, n = 0;
-    ksv_key_t *keys = calloc(cap, sizeof(ksv_key_t));
-    if (!keys) return -1;
-    const char *p = json;
-    for (;;) {
-        const char *cs = strstr(p, "\"label\":\"");
-        if (!cs) break;
-        cs += strlen("\"label\":\"");
-        const char *ce = strchr(cs, '"');
-        if (!ce) break;
-        const char *ps = strstr(ce, "\"pubBlob\":\"");
-        if (!ps) break;
-        ps += strlen("\"pubBlob\":\"");
-        const char *pe = strchr(ps, '"');
-        if (!pe) break;
-        p = pe;
-        // APK 条目的 pubBlob 是空串，只有 SSH 钥匙才有公钥 blob
-        if (pe == ps) continue;
-        if (n >= cap) { cap *= 2; keys = realloc(keys, cap * sizeof(ksv_key_t)); }
-        keys[n].comment = strndup(cs, (size_t) (ce - cs));
-        keys[n].pub = strndup(ps, (size_t) (pe - ps));
-        n++;
+static int json_hex4(const char **p, unsigned *cp) {
+    *cp = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned c = (unsigned char) **p, d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        (*p)++;
+        *cp = (*cp << 4) | d;
     }
+    return 0;
+}
+
+static char *json_string(const char **p) {
+    if (*(*p)++ != '"') return NULL;
+    char *out = malloc(strlen(*p) + 1);
+    if (!out) return NULL;
+    size_t n = 0;
+    while (**p && **p != '"') {
+        unsigned c = (unsigned char) *(*p)++;
+        if (c < 0x20) goto bad;
+        if (c != '\\') { out[n++] = (char) c; continue; }
+        c = (unsigned char) **p;
+        if (!c) goto bad;
+        (*p)++;
+        switch (c) {
+            case '"': case '\\': case '/': out[n++] = (char) c; break;
+            case 'b': out[n++] = '\b'; break;
+            case 'f': out[n++] = '\f'; break;
+            case 'n': out[n++] = '\n'; break;
+            case 'r': out[n++] = '\r'; break;
+            case 't': out[n++] = '\t'; break;
+            case 'u': {
+                unsigned cp, low;
+                if (json_hex4(p, &cp) != 0) goto bad;
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if ((*p)[0] != '\\' || (*p)[1] != 'u') goto bad;
+                    *p += 2;
+                    if (json_hex4(p, &low) != 0 || low < 0xdc00 || low > 0xdfff) goto bad;
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+                }
+                if (text_utf8(out, &n, cp) != 0) goto bad;
+                break;
+            }
+            default: goto bad;
+        }
+    }
+    if (**p != '"') goto bad;
+    (*p)++;
+    out[n] = 0;
+    return out;
+bad:
+    free(out);
+    return NULL;
+}
+
+/* Skip unknown values structurally, including nested objects/arrays. */
+static int json_skip(const char **p, unsigned depth) {
+    json_ws(p);
+    if (depth > 32) return -1;
+    if (**p == '"') {
+        char *s = json_string(p);
+        if (!s) return -1;
+        free(s);
+    } else if (**p == '{' || **p == '[') {
+        int object = **p == '{';
+        char end = object ? '}' : ']';
+        (*p)++; json_ws(p);
+        if (**p == end) { (*p)++; return 0; }
+        for (;;) {
+            if (object) {
+                if (**p != '"') return -1;
+                char *key = json_string(p);
+                if (!key) return -1;
+                free(key); json_ws(p);
+                if (**p != ':') return -1;
+                (*p)++;
+            }
+            if (json_skip(p, depth + 1) != 0) return -1;
+            json_ws(p);
+            if (**p == end) { (*p)++; break; }
+            if (**p != ',') return -1;
+            (*p)++;
+            json_ws(p);
+        }
+    } else if (!strncmp(*p, "true", 4)) *p += 4;
+    else if (!strncmp(*p, "false", 5)) *p += 5;
+    else if (!strncmp(*p, "null", 4)) *p += 4;
+    else {
+        if (**p == '-') (*p)++;
+        if (**p == '0') (*p)++;
+        else {
+            if (**p < '1' || **p > '9') return -1;
+            while (isdigit((unsigned char) **p)) (*p)++;
+        }
+        if (**p == '.') {
+            (*p)++;
+            if (!isdigit((unsigned char) **p)) return -1;
+            while (isdigit((unsigned char) **p)) (*p)++;
+        }
+        if (**p == 'e' || **p == 'E') {
+            (*p)++;
+            if (**p == '+' || **p == '-') (*p)++;
+            if (!isdigit((unsigned char) **p)) return -1;
+            while (isdigit((unsigned char) **p)) (*p)++;
+        }
+    }
+    return 0;
+}
+
+static void free_pubkeys(ksv_key_t *keys, int n) {
+    for (int i = 0; i < n; i++) { free(keys[i].comment); free(keys[i].pub); }
+    free(keys);
+}
+
+static int parse_entry_json(const char **p, ksv_key_t **keys, int *n) {
+    char *type = NULL, *label = NULL, *pub = NULL;
+    json_ws(p);
+    if (**p != '{') return -1;
+    (*p)++; json_ws(p);
+    if (**p != '}') for (;;) {
+        if (**p != '"') goto bad;
+        char *key = json_string(p);
+        if (!key) goto bad;
+        json_ws(p);
+        if (**p != ':') { free(key); goto bad; }
+        (*p)++; json_ws(p);
+        char **field = !strcmp(key, "type") ? &type :
+                       !strcmp(key, "label") ? &label :
+                       !strcmp(key, "pubBlob") ? &pub : NULL;
+        free(key);
+        if (field) {
+            if (**p != '"') goto bad;
+            char *value = json_string(p);
+            if (!value) goto bad;
+            free(*field); *field = value;
+        } else if (json_skip(p, 0) != 0) goto bad;
+        json_ws(p);
+        if (**p == '}') break;
+        if (**p != ',') goto bad;
+        (*p)++; json_ws(p);
+    }
+    (*p)++;
+    if (type && !strcmp(type, "ssh") && pub && *pub) {
+        if (!label && !(label = strdup(""))) goto bad;
+        ksv_key_t *grown = realloc(*keys, ((size_t) *n + 1) * sizeof **keys);
+        if (!grown) goto bad;
+        *keys = grown;
+        (*keys)[*n] = (ksv_key_t) {.comment = label, .pub = pub};
+        (*n)++; label = pub = NULL;
+    }
+    free(type); free(label); free(pub);
+    return 0;
+bad:
+    free(type); free(label); free(pub);
+    return -1;
+}
+
+
+/* Read a start tag's name attribute, respecting either quote and attribute order. */
+static char *prefs_tag_attr(const char *p, const char *end, const char *attr) {
+    char *name = NULL;
+    while (p < end) {
+        while (p < end && isspace((unsigned char) *p)) p++;
+        if (p == end || *p == '/') break;
+        const char *key = p;
+        while (p < end && !isspace((unsigned char) *p) && *p != '=') p++;
+        size_t len = (size_t) (p - key);
+        while (p < end && isspace((unsigned char) *p)) p++;
+        if (p == end || *p++ != '=') goto bad;
+        while (p < end && isspace((unsigned char) *p)) p++;
+        if (p == end || (*p != '\'' && *p != '"')) goto bad;
+        char quote = *p++;
+        const char *value = p;
+        while (p < end && *p != quote) p++;
+        if (p == end) goto bad;
+        if (len == strlen(attr) && !memcmp(key, attr, len)) {
+            if (name) goto bad;
+            name = unescape_xml(value, (size_t) (p - value));
+            if (!name) goto bad;
+        }
+        p++;
+    }
+    return name;
+bad:
+    free(name);
+    return NULL;
+}
+
+static int parse_prefs_pubkeys(const char *xml, ksv_key_t **out) {
+    ksv_key_t *keys = NULL;
+    int n = 0, migrated = 0;
+    const char *p = xml;
+    *out = NULL;
+    while ((p = strchr(p, '<')) != NULL) {
+        if (!strncmp(p, "<!--", 4)) {
+            const char *end = strstr(p + 4, "-->");
+            if (!end) goto bad;
+            p = end + 3; continue;
+        }
+        const char *tag = ++p;
+        while (*p && !isspace((unsigned char) *p) && *p != '>' && *p != '/') p++;
+        size_t taglen = (size_t) (p - tag);
+        const char *attrs = p;
+        char quote = 0;
+        for (; *p; p++) {
+            if (quote) { if (*p == quote) quote = 0; }
+            else if (*p == '\'' || *p == '"') quote = *p;
+            else if (*p == '>') break;
+        }
+        if (!*p) goto bad;
+        const char *end = p++;
+        char *name = prefs_tag_attr(attrs, end, "name");
+        if (!name) continue;
+        if (!strcmp(name, "vault_storage_version")) {
+            char *version = prefs_tag_attr(attrs, end, "value");
+            migrated = taglen == 3 && !memcmp(tag, "int", 3) && version && !strcmp(version, "2");
+            free(version);
+        }
+        if (taglen != 6 || memcmp(tag, "string", 6) || (end > attrs && end[-1] == '/')) {
+            free(name); continue;
+        }
+        const char *close = strstr(p, "</string>");
+        if (!close) { free(name); goto bad; }
+        char *value = unescape_xml(p, (size_t) (close - p));
+        if (!value) { free(name); goto bad; }
+        if (!strncmp(name, "entry_", 6)) {
+            const char *j = value;
+            int rc = parse_entry_json(&j, &keys, &n);
+            json_ws(&j);
+            if (rc != 0 || *j) { free(name); free(value); goto bad; }
+        }
+        free(name); free(value);
+        p = close + 9;
+    }
+    /* Only committed v2 storage is authoritative; old data is never returned. */
+    if (!migrated) { free_pubkeys(keys, n); keys = NULL; n = 0; }
     *out = keys;
     return n;
+bad:
+    free_pubkeys(keys, n);
+    return -1;
 }
 
 static int load_pubkeys(ksv_key_t **out) {
-    // 1) 直接读 app 的 shared_prefs（root 可读，公钥明文）
-    char *xml = read_file(PREFS_PATH);
-    if (xml) {
-        char *json = extract_prefs_entries(xml);
-        free(xml);
-        if (json) {
-            int n = parse_entries_json(json, out);
-            free(json);
-            if (n > 0) return n;
-            klog("prefs 里没有 SSH 条目");
-        } else {
-            klog("prefs 里找不到 key_entries");
-        }
-    } else {
-        klog("读不到 %s", PREFS_PATH);
-    }
     *out = NULL;
-    return 0;
+    char *xml = read_file(PREFS_PATH);
+    if (!xml) { klog("读不到 %s", PREFS_PATH); return 0; }
+    int n = parse_prefs_pubkeys(xml, out);
+    free(xml);
+    if (n < 0) { klog("prefs 公钥数据格式错误"); return 0; }
+    return n;
 }
 
 // ---------------------------------------------------------------- 协议读写
@@ -480,6 +720,9 @@ static int tlv_next(tlv_t *t, unsigned char *tag, const unsigned char **v, size_
  * 返回 0 成功，-1 传输错误/格式非法，-2 版本不支持。
  */
 static int ksv_read_frame(int fd, const unsigned char *first4, ksv_frame_t *f, buf_t *pl) {
+    /* Every exit leaves outputs safe for the caller's unconditional cleanup. */
+    buf_init(pl);
+    memset(f, 0, sizeof *f);
     unsigned char hdr[KSV_HDR_LEN];
     if (first4) {
         memcpy(hdr, first4, 4);
@@ -497,7 +740,6 @@ static int ksv_read_frame(int fd, const unsigned char *first4, ksv_frame_t *f, b
     f->request_id = be32(hdr + 8);
     unsigned len = be32(hdr + 12);
     if (len > KSV_MAX_PAYLOAD) return -1;
-    buf_init(pl);
     if (len > 0) {
         buf_reserve(pl, len);
         if (read_full(fd, pl->p, len) != 0) return -1;
@@ -558,7 +800,7 @@ static void log_ksv_msg(const buf_t *pl, unsigned opcode, unsigned status) {
 static int make_req_socket(char *name, size_t cap) {
     static unsigned seq = 0;
     snprintf(name, cap, "ksv-req-%d-%u", (int) getpid(), ++seq);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof sa);
@@ -579,6 +821,9 @@ static int make_req_socket(char *name, size_t cap) {
 
 /** app 的 uid（从 data 目录属主取），取不到返回 (uid_t)-1 */
 static uid_t app_uid(void) {
+#ifdef KSV_AGENT_TEST
+    return geteuid();
+#else
     static uid_t cached = (uid_t) -1;
     static int tried = 0;
     if (!tried) {
@@ -587,38 +832,105 @@ static uid_t app_uid(void) {
         if (stat("/data/data/com.dsh.keystore", &st) == 0) cached = st.st_uid;
     }
     return cached;
+#endif
+}
+
+/* Absolute CLOCK_MONOTONIC milliseconds; every phase shares one deadline. */
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int deadline_left_ms(int64_t deadline) {
+    int64_t now = monotonic_ms();
+    if (now < 0 || now >= deadline) return 0;
+    int64_t left = deadline - now;
+    return left > INT_MAX ? INT_MAX : (int) left;
+}
+
+static int wait_fd_until(int fd, short events, int64_t deadline) {
+    for (;;) {
+        int left = deadline_left_ms(deadline);
+        if (!left) return 0;
+        struct pollfd pfd = {.fd = fd, .events = events};
+        int rc = poll(&pfd, 1, left);
+        if (rc > 0) return (pfd.revents & (events | POLLERR | POLLHUP | POLLNVAL)) ? 1 : -1;
+        if (rc == 0) return 0;
+        if (errno != EINTR) return -1;
+    }
+}
+
+static int read_deadline(int fd, void *dst, size_t n, int64_t deadline) {
+    unsigned char *p = dst;
+    size_t off = 0;
+    while (off < n) {
+        int ready = wait_fd_until(fd, POLLIN, deadline);
+        if (ready <= 0) return -1;
+        ssize_t got = read(fd, p + off, n - off);
+        if (got > 0) { off += (size_t) got; continue; }
+        if (got == 0) return -1;
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        return -1;
+    }
+    return 0;
 }
 
 /**
- * 等 App 连回临时 socket 并读一帧响应。
- * 用 SO_PEERCRED 校验对端就是本机的 app（agent 是 root，别的进程不该能往里写结果）。
- * 返回 0 成功，-1 超时/传输错误。
+ * 读取一个候选 App 回帧。任何失败均保持 pl 可安全 free，调用者丢弃该连接。
  */
-static int ksv_recv_app_frame(int lfd, int timeout_ms, ksv_frame_t *f, buf_t *pl) {
-    struct pollfd pfd = {.fd = lfd, .events = POLLIN};
-    if (poll(&pfd, 1, timeout_ms) <= 0) return -1;
-    int cfd = accept(lfd, NULL, NULL);
-    if (cfd < 0) return -1;
-
+static int ksv_read_app_response(int cfd, uid_t want, unsigned rid,
+                                 int64_t deadline, ksv_frame_t *f, buf_t *pl) {
+    buf_init(pl);
+    memset(f, 0, sizeof *f);
     struct ucred cr;
     socklen_t cl = sizeof cr;
-    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) != 0) {
-        klog("拿不到回传 socket 的对端凭据，丢弃");
-        close(cfd);
-        return -1;
-    }
-    uid_t want = app_uid();
-    if (want != (uid_t) -1 && cr.uid != want) {
-        klog("回传 socket 对端 uid=%d，期望 %d，丢弃", (int) cr.uid, (int) want);
-        close(cfd);
-        return -1;
-    }
+    if (want == (uid_t) -1 ||
+        getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) != 0 || cl != sizeof cr ||
+        cr.uid != want) return -1;
 
-    struct timeval tv = {.tv_sec = 10, .tv_usec = 0};
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    int rc = ksv_read_frame(cfd, NULL, f, pl);
-    close(cfd);
-    return rc;
+    unsigned char hdr[KSV_HDR_LEN];
+    if (read_deadline(cfd, hdr, sizeof hdr, deadline) != 0) return -1;
+    if (hdr[0] != KSV_MAGIC0 || hdr[1] != KSV_MAGIC1 || hdr[2] != KSV_MAGIC2 ||
+        hdr[3] != KSV_VERSION || hdr[6] != 0 || hdr[7] != 0) return -1;
+    unsigned len = be32(hdr + 12);
+    if (len > KSV_MAX_PAYLOAD) return -1;
+    f->version = hdr[3]; f->opcode = hdr[4]; f->status = hdr[5];
+    f->request_id = be32(hdr + 8);
+    if (len) {
+        buf_reserve(pl, len);
+        if (read_deadline(cfd, pl->p, len, deadline) != 0) {
+            free(pl->p); buf_init(pl); memset(f, 0, sizeof *f); return -1;
+        }
+        pl->len = len;
+    }
+    if (f->request_id != rid) {
+        free(pl->p); buf_init(pl); memset(f, 0, sizeof *f); return -1;
+    }
+    return 0;
+}
+
+static int ksv_recv_app_frame(int lfd, uid_t want, int64_t deadline, unsigned rid,
+                              ksv_frame_t *f, buf_t *pl) {
+    buf_init(pl);
+    memset(f, 0, sizeof *f);
+    for (;;) {
+        int ready = wait_fd_until(lfd, POLLIN, deadline);
+        if (ready <= 0) return -1;
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -1;
+        }
+        int flags = fcntl(cfd, F_GETFL);
+        if (flags >= 0) (void) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+        int rc = ksv_read_app_response(cfd, want, rid, deadline, f, pl);
+        close(cfd);
+        if (rc == 0) return 0;
+        free(pl->p); buf_init(pl); memset(f, 0, sizeof *f);
+        if (deadline_left_ms(deadline) == 0) return -1;
+        /* Wrong uid/rid, truncated or malformed connections are discarded. */
+    }
 }
 
 static unsigned next_reqid(void) {
@@ -630,67 +942,155 @@ static unsigned next_reqid(void) {
  * 把一帧请求交给 App（am start + abstract socket 回传）并等回帧。
  * 成功返回 0，响应帧在 *f / *pl 里，调用方负责 free(pl->p)。
  */
+#ifndef SIGN_LOCK_PATH
+#define SIGN_LOCK_PATH "/data/adb/modules/keystore-ssh/ksv-agent.lock"
+#endif
+#define AM_KILL_GRACE_MS 250
+
+/* Lock file is persistent and root-only; never unlink it (flock inode identity matters). */
+static const char *sign_lock_path(void) {
+#ifdef KSV_AGENT_TEST
+    static char path[PATH_MAX];
+    const char *root = getenv("KSV_TEST_ROOT");
+    if (!root || !*root || snprintf(path, sizeof path, "%s/ksv-agent-sign.lock", root) >= (int) sizeof path) return NULL;
+    return path;
+#else
+    return SIGN_LOCK_PATH;
+#endif
+}
+
+static int open_sign_lock(void) {
+    const char *path = sign_lock_path();
+    if (!path) { errno = EINVAL; return -1; }
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+#ifdef KSV_AGENT_TEST
+    uid_t lock_owner = geteuid();
+#else
+    uid_t lock_owner = 0;
+#endif
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != lock_owner ||
+        (st.st_mode & 077) != 0 || st.st_nlink != 1) {
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    return fd;
+}
+
+static int lock_until(int fd, int64_t deadline) {
+    for (;;) {
+        /* Check before acquisition, then again after it: flock may succeed just
+         * after a waiter wakes past its deadline and the lock becomes free. */
+        if (!deadline_left_ms(deadline)) { errno = ETIMEDOUT; return -1; }
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            if (deadline_left_ms(deadline)) return 0;
+            (void) flock(fd, LOCK_UN);
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) return -1;
+        int left = deadline_left_ms(deadline);
+        if (!left) { errno = ETIMEDOUT; return -1; }
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
+        if (pause.tv_nsec > left * 1000000L) pause.tv_nsec = left * 1000000L;
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+}
+
+static int wait_child_until(pid_t pid, int64_t deadline, int *status) {
+    for (;;) {
+        pid_t rc = waitpid(pid, status, WNOHANG);
+        if (rc == pid) return 0;
+        if (rc < 0 && errno != EINTR) return -1;
+        int left = deadline_left_ms(deadline);
+        if (!left) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
+        if (pause.tv_nsec > left * 1000000L) pause.tv_nsec = left * 1000000L;
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+    (void) kill(pid, SIGTERM);
+    int64_t grace = monotonic_ms() + AM_KILL_GRACE_MS;
+    while (deadline_left_ms(grace) > 0) {
+        pid_t rc = waitpid(pid, status, WNOHANG);
+        if (rc == pid) return -1;
+        if (rc < 0 && errno != EINTR) return -1;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
+        nanosleep(&pause, NULL);
+    }
+    (void) kill(pid, SIGKILL);
+    while (waitpid(pid, status, 0) < 0 && errno == EINTR) {}
+    return -1;
+}
+
 static int ksv_call_app(unsigned char opcode, unsigned rid, const buf_t *req,
                         ksv_frame_t *f, buf_t *pl) {
+    buf_init(pl);
+    memset(f, 0, sizeof *f);
+    int64_t start = monotonic_ms();
+    if (start < 0) return -1;
+    int64_t deadline = start + SIGN_TIMEOUT_MS;
+    int lockfd = open_sign_lock();
+    if (lockfd < 0) { klog("打开签名串行锁失败: %s", strerror(errno)); return -1; }
+    int rc = -1, lfd = -1;
+    char *b64 = NULL;
+    pid_t pid = -1;
+    int child_status = 0;
+    if (lock_until(lockfd, deadline) != 0) goto done;
+    if (!deadline_left_ms(deadline)) { errno = ETIMEDOUT; goto done; }
+
     char sock_name[128];
-    int lfd = make_req_socket(sock_name, sizeof sock_name);
-    if (lfd < 0) {
-        klog("建回传 socket 失败");
-        return -1;
-    }
+    lfd = make_req_socket(sock_name, sizeof sock_name);
+    if (lfd < 0) { klog("建回传 socket 失败"); goto done; }
     char sock_arg[160];
     snprintf(sock_arg, sizeof sock_arg, "@%s", sock_name);
-
-    buf_t frame;
-    buf_init(&frame);
+    buf_t frame; buf_init(&frame);
     unsigned char hdr[KSV_HDR_LEN] = {0};
-    hdr[0] = KSV_MAGIC0;
-    hdr[1] = KSV_MAGIC1;
-    hdr[2] = KSV_MAGIC2;
-    hdr[3] = KSV_VERSION;
-    hdr[4] = opcode;
-    hdr[5] = 0;
-    put_be32(hdr + 8, rid);
-    put_be32(hdr + 12, (unsigned) req->len);
+    hdr[0] = KSV_MAGIC0; hdr[1] = KSV_MAGIC1; hdr[2] = KSV_MAGIC2;
+    hdr[3] = KSV_VERSION; hdr[4] = opcode;
+    put_be32(hdr + 8, rid); put_be32(hdr + 12, (unsigned) req->len);
     buf_put(&frame, hdr, KSV_HDR_LEN);
     if (req->len) buf_put(&frame, req->p, req->len);
-
-    char *b64 = b64_encode(frame.p, frame.len);
+    b64 = b64_encode(frame.p, frame.len);
     free(frame.p);
-    if (!b64) {
-        close(lfd);
-        return -1;
-    }
-
-    char *argv[] = {
-            "am", "start", "-n", SIGN_COMPONENT,
-            "--es", "ksv", b64,
-            "--es", "sock", sock_arg,
-            NULL
-    };
-    pid_t pid = fork();
+    if (!b64) goto done;
+    char *argv[] = {"am", "start", "-n", SIGN_COMPONENT,
+                    "--es", "ksv", b64, "--es", "sock", sock_arg, NULL};
+    /* Do not launch a biometric prompt for a request already past deadline. */
+    if (!deadline_left_ms(deadline)) { errno = ETIMEDOUT; goto done; }
+    pid = fork();
     if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); }
         execv(AM_PATH, argv);
         _exit(127);
     }
-    if (pid < 0) {
-        klog("fork 失败: %s", strerror(errno));
-        free(b64);
-        close(lfd);
-        return -1;
+    if (pid < 0) { klog("fork 失败: %s", strerror(errno)); goto done; }
+    if (wait_child_until(pid, deadline, &child_status) != 0) { pid = -1; goto done; }
+    pid = -1;
+    free(b64); b64 = NULL;
+    rc = ksv_recv_app_frame(lfd, app_uid(), deadline, rid, f, pl);
+    if (rc != 0) klog("app 无响应/超时（没拉起或指纹未通过）");
+done:
+    if (pid > 0) {
+        (void) kill(pid, SIGTERM);
+        int64_t grace = monotonic_ms() + AM_KILL_GRACE_MS;
+        while (deadline_left_ms(grace) > 0) {
+            pid_t wr = waitpid(pid, &child_status, WNOHANG);
+            if (wr == pid) { pid = -1; break; }
+            if (wr < 0 && errno != EINTR) { pid = -1; break; }
+            struct timespec pause = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
+            nanosleep(&pause, NULL);
+        }
+        if (pid > 0) { (void) kill(pid, SIGKILL); while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {} }
     }
-    waitpid(pid, NULL, 0);
     free(b64);
-
-    int rc = ksv_recv_app_frame(lfd, SIGN_TIMEOUT_MS, f, pl);
-    close(lfd);
-    if (rc != 0) {
-        klog("app 无响应/超时（没拉起或指纹未通过）");
-        return -1;
-    }
-    return 0;
+    if (lfd >= 0) close(lfd);
+    if (rc != 0) { free(pl->p); buf_init(pl); memset(f, 0, sizeof *f); }
+    (void) flock(lockfd, LOCK_UN);
+    close(lockfd);
+    return rc;
 }
 
 /**
@@ -1448,9 +1848,18 @@ static int make_tcp_listener(int port) {
     return fd;
 }
 
-/** 子进程：关掉继承来的监听 fd，处理一条连接。 */
+/** 子进程：恢复可 waitpid 的 SIGCHLD 处置，再处理一条连接。 */
+static int worker_sigchld_default(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    return sigaction(SIGCHLD, &sa, NULL);
+}
+
 static void spawn_conn(int c, const char *peer, int lfd, int sfd, int dfd) {
     if (fork() == 0) {
+        if (worker_sigchld_default() != 0) _exit(1);
         close(lfd);
         if (sfd >= 0) close(sfd);
         if (dfd >= 0) close(dfd);

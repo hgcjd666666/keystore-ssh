@@ -19,6 +19,9 @@
 
 # 重新忽略构建/环境产物（覆盖上面按扩展名的放行）
 local.properties
+/app/debug.keystore
+*.jks
+*.keystore
 /build/
 /app/build/
 /.gradle/

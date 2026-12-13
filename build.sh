@@ -57,7 +57,7 @@ build_module() {
 
     find "$stage" -type f -exec chmod 0644 {} +
     chmod 0755 "$stage/service.sh" "$stage/customize.sh" "$stage/hotinstall.sh" \
-               "$stage/META-INF/com/google/android/update-binary" \
+               "$stage/action.sh" "$stage/META-INF/com/google/android/update-binary" \
                "$stage/bin/ksv-agent"
 
     mkdir -p dist

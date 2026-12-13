@@ -13,9 +13,10 @@ if type set_perm >/dev/null 2>&1; then
   set_perm_recursive "$MODPATH" 0 0 0755 0644
   set_perm "$MODPATH/service.sh" 0 0 0755
   set_perm "$MODPATH/hotinstall.sh" 0 0 0755
+  set_perm "$MODPATH/action.sh" 0 0 0755
   [ -f "$MODPATH/bin/ksv-agent" ] && set_perm "$MODPATH/bin/ksv-agent" 0 0 0755
 else
-  chmod 0755 "$MODPATH/service.sh" "$MODPATH/hotinstall.sh" "$MODPATH/bin/ksv-agent" 2>/dev/null
+  chmod 0755 "$MODPATH/service.sh" "$MODPATH/hotinstall.sh" "$MODPATH/action.sh" "$MODPATH/bin/ksv-agent" 2>/dev/null
 fi
 
 ui_print "- 重启后自己就起来了"

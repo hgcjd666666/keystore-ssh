@@ -10,7 +10,4 @@
 
 MODDIR=${0%/*}
 
-setsid "$MODDIR/bin/ksv-agent" \
-  -s /tmp/ksv-agent.sock \
-  -l /tmp/ksv-agent.log \
-  --lock &
+"$MODDIR/action.sh" start

@@ -104,6 +104,7 @@ object SshAgentProtocol {
         s.keyBlob = r.string()
         s.data = r.string()
         s.flags = r.u32()
+        if (!r.atEnd()) throw IOException("trailing sign request fields")
         s.keyType = keyTypeOf(s.keyBlob)
         return s
     }
@@ -132,6 +133,25 @@ object SshAgentProtocol {
         } catch (e: Exception) {
             keyBlob
         }
+    }
+
+    /** 待签认证报文必须属于已验签的会话、服务器和本次所选公钥。 */
+    @JvmStatic
+    fun matchesHostboundRequest(
+        data: ByteArray, sessionId: ByteArray, hostkey: ByteArray, publicKey: ByteArray,
+    ): Boolean = try {
+        val r = Reader(data, 0)
+        r.string().contentEquals(sessionId) &&
+            r.u8() == 50 &&
+            r.string().isNotEmpty() &&
+            r.string().contentEquals("ssh-connection".toByteArray(StandardCharsets.US_ASCII)) &&
+            r.string().contentEquals(HOSTBOUND.toByteArray(StandardCharsets.US_ASCII)) &&
+            r.u8() == 1 &&
+            r.string().contentEquals(ED25519.toByteArray(StandardCharsets.US_ASCII)) &&
+            r.string().contentEquals(publicKey) &&
+            r.string().contentEquals(hostkey) && r.atEnd()
+    } catch (e: Exception) {
+        false
     }
 
     /** 用 Ed25519 seed 对 data 签名，返回 agent 的签名 blob */
@@ -192,12 +212,14 @@ object SshAgentProtocol {
 
         fun string(): ByteArray {
             val len = u32().toInt()
-            if (len < 0 || pos + len > buf.size) throw EOFException()
+            if (len < 0 || len > buf.size - pos) throw EOFException()
             val out = ByteArray(len)
             System.arraycopy(buf, pos, out, 0, len)
             pos += len
             return out
         }
+
+        fun atEnd(): Boolean = pos == buf.size
 
         fun remaining(): ByteArray {
             val out = ByteArray(buf.size - pos)

@@ -161,7 +161,7 @@ agent → PC : CERT_OK rid=2 { CERT × N }
 
 SSH agent 协议（OpenSSH 标准）原样保留：
 
-- `SSH2_AGENTC_REQUEST_IDENTITIES` → 读 App 的 shared_prefs 里明文公钥
+- `SSH2_AGENTC_REQUEST_IDENTITIES` → 读 App 的 `/data/user/0/com.dsh.keystore/shared_prefs/keys.xml` 明文公钥：逐条读取 `entry_<id>` 的 JSON，仅在 integer `vault_storage_version=2` 时返回 SSH 条目。不读取或迁移旧 `ssh_vault.xml`，密钥由用户重新导入。新增和删除只提交对应条目，不维护共享列表或索引。
 - `SSH_AGENTC_EXTENSION` + `session-bind@openssh.com` → 记下 hostkey / session_id /
   服务器签名，供 App 侧验证"请求确实来自这台服务器"
 - `SSH2_AGENTC_SIGN_REQUEST` → 转成 KSV 帧 `SIGN`，scope=SSH，载荷带上
@@ -191,7 +191,7 @@ SSH agent 协议（OpenSSH 标准）原样保留：
 | agent 是 root | App 回传时用 `SO_PEERCRED` 校验对端 uid == 0，否则丢弃结果 |
 | App 是唯一私钥持有者 | agent 用 `stat(/data/data/com.dsh.keystore)` 的 uid 校验回传 socket 的对端 uid |
 | 请求方身份 | agent 在 `PEER` 里填 TCP 对端 IP，App 显示给用户看；不参与授权 |
-| SSH 服务器身份 | `session-bind@openssh.com` 的签名必须验签通过，且签名数据里的 hostkey 必须与 session-bind 的一致，否则 fail closed |
+| SSH 服务器身份 | `session-bind@openssh.com` 的签名必须验签通过；hostbound 认证数据的 session ID、hostkey 必须与绑定一致，公钥必须与选定条目一致；消息类型、service、method、签名标志、算法和末尾边界均须校验，否则 fail closed |
 | 指纹 | `setUserAuthenticationRequired` + `setUserAuthenticationValidityDurationSeconds(-1)`，每次签名都要指纹，没有免验证窗口 |
 | 传输 | 局域网明文。私钥不出手机；签名的价值受 APK 内容与 SSH 登录目标约束，不做额外加密 |
 

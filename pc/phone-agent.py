@@ -22,12 +22,13 @@ phone-agent —— PC 侧守护程序，把手机上的 SSH agent 变成本地�
 环境变量 PHONE_AGENT_HOST / PHONE_AGENT_PORT / PHONE_AGENT_SOCK 可代替参数。
 """
 import argparse
-import atexit
+import errno
 import base64
 import hashlib
 import os
 import socket
 import signal
+import stat
 import struct
 import sys
 import threading
@@ -153,7 +154,132 @@ def sign_data(host: str, port: int, pub_blob: bytes, data: bytes) -> bytes:
 
 # ---------------------------------------------------------------- 子命令
 
+class _ServeSocket:
+    """Own the pathname under a persistent, never-unlinked sidecar flock."""
+
+    def __init__(self, path):
+        import fcntl
+
+        self.srv = None
+        self.dir_fd = self.lock_fd = None
+        self.identity = None
+        parent, self.name = os.path.split(os.path.abspath(path))
+        self.path = os.path.join(os.path.realpath(parent), self.name)
+        try:
+            self.dir_fd = os.open(os.path.dirname(self.path), os.O_RDONLY | os.O_DIRECTORY)
+            self.lock_fd = os.open(self.name + ".lock", os.O_RDWR | os.O_CREAT
+                                   | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
+                                   dir_fd=self.dir_fd)
+            info = os.fstat(self.lock_fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o022):
+                raise RuntimeError("不安全的 socket 锁文件")
+            try:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise RuntimeError("已有 phone-agent 实例使用此 socket") from e
+            if not self._same(info, self._stat(self.name + ".lock")):
+                raise RuntimeError("socket 锁文件已被替换")
+            old = self._stat(self.name)
+            if old is not None:
+                if not stat.S_ISSOCK(old.st_mode):
+                    raise RuntimeError("拒绝覆盖非 socket 文件或符号链接")
+                # Only ECONNREFUSED proves a leftover socket. Timeouts, permission
+                # errors and a full listen backlog must leave the endpoint intact.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe_sock:
+                    probe_sock.settimeout(0.25)
+                    try:
+                        probe_sock.connect(self.path)
+                    except OSError as e:
+                        if e.errno != errno.ECONNREFUSED:
+                            raise RuntimeError("无法确认 socket 已失效，拒绝删除") from e
+                    else:
+                        raise RuntimeError("socket 仍在监听，拒绝覆盖")
+                if not self._same(old, self._stat(self.name)):
+                    raise RuntimeError("socket 路径已被替换，拒绝删除")
+                os.unlink(self.name, dir_fd=self.dir_fd)
+            self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.srv.bind(self.path)
+            own = self._stat(self.name)
+            if own is None or not stat.S_ISSOCK(own.st_mode):
+                raise RuntimeError("新建 socket 路径已被替换")
+            self.identity = own
+            os.chmod(self.name, 0o600, dir_fd=self.dir_fd, follow_symlinks=False)
+            changed = self._stat(self.name)
+            if (changed is None or not stat.S_ISSOCK(changed.st_mode)
+                    or (own.st_dev, own.st_ino) != (changed.st_dev, changed.st_ino)):
+                raise RuntimeError("新建 socket 路径已被替换")
+            self.identity = changed
+            self.srv.listen(16)
+        except BaseException:
+            self.close()
+            raise
+
+    def _stat(self, name):
+        try:
+            return os.stat(name, dir_fd=self.dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _same(a, b):
+        return (a is not None and b is not None
+                and (a.st_dev, a.st_ino, a.st_mode, a.st_ctime_ns)
+                == (b.st_dev, b.st_ino, b.st_mode, b.st_ctime_ns))
+
+    def close(self):
+        if self.srv is not None:
+            self.srv.close()
+            self.srv = None
+        try:
+            if self.identity is not None and self._same(self.identity, self._stat(self.name)):
+                os.unlink(self.name, dir_fd=self.dir_fd)
+        except OSError:
+            pass
+        finally:
+            self.identity = None
+            # Release the lock last, and never unlink its stable inode.
+            for attr in ("lock_fd", "dir_fd"):
+                fd = getattr(self, attr)
+                if fd is not None:
+                    os.close(fd)
+                    setattr(self, attr, None)
+
+
+def _pump(src: socket.socket, dst: socket.socket):
+    """转发原始字节；正常 EOF 只半关闭目标写方向。"""
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        # An I/O failure cannot complete a graceful half-close. Stop both
+        # directions so the peer pump cannot remain blocked in recv().
+        for endpoint in (src, dst):
+            try:
+                endpoint.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
 def cmd_serve(args):
+    endpoint = _ServeSocket(args.sock)
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        return _serve(args, endpoint.srv)
+    finally:
+        endpoint.close()
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _serve(args, srv):
     host, port, sock_path = args.host, args.port, args.sock
     auto = host in ("", "auto")
     phone = {"ip": None if auto else host, "port": port}
@@ -175,41 +301,10 @@ def cmd_serve(args):
                     print("[phone-agent] 局域网里没找到手机", flush=True)
             return phone["ip"], phone["port"]
 
-    if os.path.exists(sock_path):
-        os.unlink(sock_path)
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(sock_path)
-    os.chmod(sock_path, 0o600)
-    srv.listen(16)
-
-    def cleanup():
-        try:
-            os.unlink(sock_path)
-        except OSError:
-            pass
-
-    atexit.register(cleanup)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-
     print(f"[phone-agent] unix {sock_path} -> "
           f"{'auto（局域网发现）' if auto else f'tcp {host}:{port}'}", flush=True)
     if auto:
         resolve()
-
-    def pump(src: socket.socket, dst: socket.socket):
-        try:
-            while True:
-                data = src.recv(65536)
-                if not data:
-                    break
-                dst.sendall(data)
-        except (OSError, EOFError):
-            pass
-        finally:
-            try:
-                dst.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
 
     def handle(client: socket.socket):
         upstream = None
@@ -228,10 +323,12 @@ def cmd_serve(args):
                 return
             upstream.settimeout(None)
             client.settimeout(None)
-            t = threading.Thread(target=pump, args=(client, upstream), daemon=True)
+            t = threading.Thread(target=_pump, args=(client, upstream), daemon=True)
             t.start()
-            pump(upstream, client)
-            t.join(timeout=1)
+            _pump(upstream, client)
+            # On clean EOF the reverse pump must finish naturally. On an I/O
+            # error _pump shuts down both sockets, which unblocks this join.
+            t.join()
         except Exception as e:
             print(f"[phone-agent] conn error: {e}", flush=True)
         finally:
