@@ -400,8 +400,35 @@ def cmd_check(args):
     return 0
 
 
+def arp_neighbors():
+    """ARP 表里已经解析的主机。先探测这些地址不会触发 ARP 排队，成功率高。"""
+    out = []
+    try:
+        with open("/proc/net/arp", encoding="ascii", errors="ignore") as f:
+            for line in f.readlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] != "0x0":
+                    out.append(parts[0])
+    except OSError:
+        pass
+    return out
+
+
+def default_net_hosts():
+    """默认路由出口所在 /24 的主机。手机通常就在这里，先扫可避开 ARP 拥塞。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("1.1.1.1", 80))      # UDP connect 不发包，只取路由源地址
+        addr = s.getsockname()[0]
+        s.close()
+    except OSError:
+        return []
+    net = addr.rsplit(".", 1)[0]
+    return [f"{net}.{i}" for i in range(1, 255) if f"{net}.{i}" != addr]
+
+
 def local_hosts():
-    """枚举本机各物理网卡所在子网里的其他主机 IP（跳过虚拟网卡）"""
+    """枚举本机各物理网卡所在子网里的其他主机 IP（默认路由网段优先）"""
     import fcntl
     hosts = []
     try:
@@ -435,6 +462,10 @@ def local_hosts():
                     hosts.append(candidate)
         except Exception:
             continue
+    primary = default_net_hosts()
+    if primary:
+        want = set(primary)
+        hosts = primary + [ip for ip in hosts if ip not in want]
     return hosts
 
 
@@ -454,12 +485,24 @@ def probe(wait: float = 2.0, quiet: bool = False) -> dict:
             pass
     # 2) 子网单播扫描（可靠路径）；非阻塞发送，不会被 ARP 拖住
     hosts = local_hosts()
+    # 已解析的邻居放最前：手机常在 ARP 表里，先发给它就不受后续 ARP 拥塞影响。
+    seen = set()
+    ordered = []
+    for ip in arp_neighbors() + hosts:
+        if ip not in seen:
+            seen.add(ip)
+            ordered.append(ip)
+    hosts = ordered
     for ip in hosts:
-        try:
-            sock.sendto(DISCOVER_PROBE, (ip, DISCOVERY_PORT))
-            sent += 1
-        except OSError:
-            continue
+        # 非阻塞 socket 在 ARP 未解析时会对部分地址返回 EAGAIN，直接丢弃会让
+        # 手机那一包静默消失，所以失败要重试几次。
+        for _ in range(4):
+            try:
+                sock.sendto(DISCOVER_PROBE, (ip, DISCOVERY_PORT))
+                sent += 1
+                break
+            except OSError:
+                time.sleep(0.002)
 
     sock.setblocking(True)
     sock.settimeout(0.2)

@@ -1609,6 +1609,10 @@ static int setup_unix_listener(const char *path) {
         errno = e;
         return -1;
     }
+    /* 本机普通用户（openssh/git）也要能连。socket 只把请求转给 App，
+     * 真正签名仍要 App 内指纹放行，放宽到 0666 不降低私钥安全性。 */
+    if (chmod(path, 0666) != 0)
+        klog("chmod %s 0666 失败: %s（本机非 root 的 ssh 可能连不上）", path, strerror(errno));
     return fd;
 }
 
