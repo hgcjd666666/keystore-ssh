@@ -1,6 +1,6 @@
 id=keystore-ssh
 name=KeystoreSSH Agent
-version=v0.3.2
-versionCode=4
+version=v0.3.3
+versionCode=5
 author=dsh
 description=KeystoreSSH agent；Action 按钮可启动或停止服务

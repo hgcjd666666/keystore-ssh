@@ -191,6 +191,93 @@ static void test_app_response(void) {
     }
 }
 
+static void test_list_apk(void) {
+    /* 一条 SSH + 一条 APK：目录解析、SSH 过滤、LIST_APK 响应（不调用 App） */
+    buf_t xml;
+    prefs_start(&xml);
+    text_put(&xml, "<int name='vault_storage_version' value='2'/>");
+    pref_string(&xml, "entry_ssh1",
+        "{\"id\":\"ssh1\",\"type\":\"ssh\",\"label\":\"opafRace\",\"pubBlob\":\"bmV3\"}");
+    pref_string(&xml, "entry_apk1",
+        "{\"id\":\"apk1\",\"type\":\"apk\",\"label\":\"黄金\",\"sigAlg\":\"SHA256withRSA\","
+        "\"cert\":\"AQID\\nBAUG\"}");
+    text_put(&xml, "</map>");
+    buf_put(&xml, "", 1);
+
+    ksv_entry_t *entries = NULL;
+    int en = parse_prefs_entries((const char *) xml.p, &entries);
+    assert(en == 2);
+    assert(!strcmp(entries[0].id, "ssh1") && !strcmp(entries[0].type, "ssh"));
+    assert(!strcmp(entries[1].id, "apk1") && !strcmp(entries[1].label, "黄金"));
+    assert(!strcmp(entries[1].alg, "SHA256withRSA"));
+    assert(!strcmp(entries[1].cert, "AQID\nBAUG"));
+    free_entries(entries, en);
+
+    ksv_key_t *keys = NULL;
+    int kn = parse_prefs_pubkeys((const char *) xml.p, &keys);
+    assert(kn == 1 && !strcmp(keys[0].pub, "bmV3") && !strcmp(keys[0].comment, "opafRace"));
+    free_pubkeys(keys, kn);
+
+    const char *root = getenv("KSV_TEST_ROOT");
+    assert(root && *root);
+    char path[PATH_MAX];
+    assert(snprintf(path, sizeof path, "%s/prefs-%d.xml", root, (int) getpid()) < (int) sizeof path);
+    FILE *fp = fopen(path, "wb");
+    assert(fp);
+    assert(fwrite(xml.p, 1, xml.len - 1, fp) == xml.len - 1);
+    fclose(fp);
+    free(xml.p);
+    assert(setenv("KSV_TEST_PREFS", path, 1) == 0);
+
+    int fd[2];
+    pair_open(fd);
+    assert(ksv_write_frame(fd[0], KSV_OP_LIST_APK, KSV_OK, 9, NULL, 0) == 0);
+    assert(shutdown(fd[0], SHUT_WR) == 0);
+    handle_ksv_conn(fd[1], "local-test", NULL);
+    ksv_frame_t f;
+    buf_t pl;
+    assert(ksv_read_frame(fd[0], NULL, &f, &pl) == 0);
+    assert(f.opcode == KSV_OP_LIST_APK_OK && f.status == KSV_OK && f.request_id == 9);
+    int seen = 0;
+    for (size_t pos = 0; pos + 3 <= pl.len;) {
+        unsigned char tag = pl.p[pos];
+        size_t n = ((size_t) pl.p[pos + 1] << 8) | pl.p[pos + 2];
+        assert(pos + 3 + n <= pl.len);
+        if (tag == KSV_TAG_APK_ENTRY) {
+            seen++;
+            const unsigned char *q = pl.p + pos + 3;
+            size_t qn = n, qpos = 0;
+            int certs = 0;
+            while (qpos + 3 <= qn) {
+                unsigned char t2 = q[qpos];
+                size_t l2 = ((size_t) q[qpos + 1] << 8) | q[qpos + 2];
+                assert(qpos + 3 + l2 <= qn);
+                const unsigned char *v = q + qpos + 3;
+                if (t2 == KSV_TAG_KEY)
+                    assert(l2 == 4 && !memcmp(v, "apk1", 4));
+                else if (t2 == KSV_TAG_LABEL)
+                    assert(l2 == 6 && !memcmp(v, "黄金", 6));
+                else if (t2 == KSV_TAG_ALG)
+                    assert(l2 == 13 && !memcmp(v, "SHA256withRSA", 13));
+                else if (t2 == KSV_TAG_CERT) {
+                    if (certs == 0) assert(l2 == 3 && !memcmp(v, "\1\2\3", 3));
+                    if (certs == 1) assert(l2 == 3 && !memcmp(v, "\4\5\6", 3));
+                    certs++;
+                }
+                qpos += 3 + l2;
+            }
+            assert(qpos == qn && certs == 2);
+        }
+        pos += 3 + n;
+    }
+    assert(seen == 1);
+    free(pl.p);
+    close(fd[0]);
+    close(fd[1]);
+    assert(unsetenv("KSV_TEST_PREFS") == 0);
+    assert(unlink(path) == 0);
+}
+
 static int test_listener(char *name, size_t cap) {
     snprintf(name, cap, "ksv-test-%d-%ld", (int)getpid(), (long)monotonic_ms());
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -335,6 +422,7 @@ int main(int argc, char **argv) {
     test_connection_eof();
     test_storage();
     test_app_response();
+    test_list_apk();
     test_bad_callback_then_good(0);
     test_bad_callback_then_good(1);
     test_total_deadline_and_child_reap();

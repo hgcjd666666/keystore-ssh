@@ -25,11 +25,11 @@ KsvApkSigner ───────────┘                     │
 
 ### 1. 手机装 app
 
-`keystore-ssh-0.3.2.apk`（release 未签名，需由发布者用手机证书签名）或 `keystore-ssh-0.3.2-debug.apk`，打开后生成密钥，或者导入已有密钥。旧版 vault 不迁移，请在新版重新导入两把密钥。
+`keystore-ssh-0.3.3.apk`（release 未签名，需由发布者用手机证书签名）或 `keystore-ssh-0.3.3-debug.apk`，打开后生成密钥，或者导入已有密钥。旧版 vault 不迁移，请在新版重新导入两把密钥。
 
 ### 2. 手机装模块（需要 root）
 
-`keystore-ssh-v0.3.2.zip`，在 Magisk / KernelSU 里安装。开机服务会自动启动 `ksv-agent`。模块详情页不带参数点击 Action 按钮即可切换启停，PID 保存在模块目录。
+`keystore-ssh-v0.3.3.zip`，在 Magisk / KernelSU 里安装。开机服务会自动启动 `ksv-agent`。模块详情页不带参数点击 Action 按钮即可切换启停，PID 保存在模块目录。
 
 ### 3. 电脑装桥接
 
@@ -77,6 +77,15 @@ java -cp "out:$JAR" ksv.KsvApkSigner --in 原.apk --out 签好的.apk --agent 19
 ```
 
 不给 `--cert` 时先向手机要证书链——证书是公开信息，这一步不弹指纹；签名那一步才要。
+
+签名前可以先列出手机上的 APK 证书条目（只读公开信息，不弹指纹，不经过 App/TEE）：
+
+```bash
+java -cp "out:$JAR" ksv.KsvApkSigner --list-apk --agent 192.168.2.2:7022
+```
+
+输出每条的 `id`、`label`、签名算法、证书 subject、SHA-256 指纹和证书张数；
+`--agent-key` 直接填这里的 `id` 即可。
 
 只做 v2：v1 明确不支持（`--min-sdk` 低于 24 直接报错），v3/v4 也不签。
 `--agent-key` 填手机上的条目 id 或 label。

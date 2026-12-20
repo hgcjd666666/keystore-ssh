@@ -39,6 +39,7 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -51,6 +52,9 @@ import java.util.Set;
  * 远程模式（私钥在手机 Keystore，PC 只发待签数据）:
  *   java -cp out:apksigner.jar ksv.KsvApkSigner --in a.apk --out b.apk \
  *        --agent 192.168.2.2:7022 --agent-key mykey [--cert cert.pem]
+ *
+ * 列出手机上的 APK 证书条目（公开信息，不弹指纹）:
+ *   java -cp out:apksigner.jar ksv.KsvApkSigner --list-apk --agent 192.168.2.2:7022
  *
  *   不给 --cert 时先向手机要证书链（KSV 协议的 CERT 请求），证书是公开信息，
  *   这一步不碰私钥、不弹指纹；随后签名才需要指纹。
@@ -70,12 +74,18 @@ public final class KsvApkSigner {
     public static void main(String[] args) throws Exception {
         String in = null, out = null, certPath = null, keyPath = null, agent = null, keyRef = null;
         int minSdk = 24;
+        boolean listApk = false;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
             if (a.equals("--help") || a.equals("-h")) {
                 System.err.println("用法: --in <apk> --out <apk> [--cert <pem>] "
-                        + "(--key <pk8> | --agent host:port [--agent-key ref]) [--min-sdk N]");
+                        + "(--key <pk8> | --agent host:port [--agent-key ref]) [--min-sdk N]\n"
+                        + "      --list-apk --agent host:port");
                 System.exit(0);
+            }
+            if (a.equals("--list-apk")) {
+                listApk = true;
+                continue;
             }
             String v = (i + 1 < args.length) ? args[++i] : null;
             if (v == null) {
@@ -100,12 +110,24 @@ public final class KsvApkSigner {
                 System.exit(2);
             }
         }
+        if (listApk) {
+            if (agent == null) {
+                System.err.println("--list-apk 需要 --agent host:port");
+                System.exit(2);
+            }
+            String[] hp = agent.split(":");
+            gHost = hp[0];
+            gPort = hp.length > 1 ? Integer.parseInt(hp[1]) : 7022;
+            listApk(gHost, gPort);
+            return;
+        }
         if (minSdk < 24) {
             throw new IllegalStateException("minSdk " + minSdk + " < 24：这些设备只认 v1 签名，本工具明确不做 v1");
         }
         if (in == null || out == null) {
             System.err.println("用法: --in <apk> --out <apk> [--cert <pem>] "
-                    + "(--key <pk8> | --agent host:port [--agent-key ref])");
+                    + "(--key <pk8> | --agent host:port [--agent-key ref])\n"
+                    + "      或: --list-apk --agent host:port");
             System.exit(1);
         }
         Path input = Paths.get(in).toAbsolutePath();
@@ -185,6 +207,61 @@ public final class KsvApkSigner {
             throw failure;
         }
         System.out.println("签名完成: " + out);
+    }
+
+    /** 列出手机上的 APK 证书条目：只读公开目录，不经过 App/TEE，不弹指纹。 */
+    static void listApk(String host, int port) throws Exception {
+        KsvProto.Frame f;
+        try (Socket s = connectKsv(host, port, 60000)) {
+            KsvProto.write(s.getOutputStream(), KsvProto.OP_LIST_APK, 0, 1, new byte[0]);
+            f = KsvProto.read(s.getInputStream());
+        }
+        if (f.opcode == KsvProto.OP_ERR && f.status == KsvProto.EOPNOTSUPP) {
+            throw new IllegalStateException("手机端 ksv-agent 不支持列出 APK 证书（EOPNOTSUPP），请更新手机上的模块");
+        }
+        if (f.opcode != KsvProto.OP_LIST_APK_OK || f.status != KsvProto.OK) {
+            throw new IllegalStateException("列出 APK 证书失败：" + f.describe());
+        }
+        List<byte[]> entries = f.all(KsvProto.TAG_APK_ENTRY);
+        if (entries.isEmpty()) {
+            System.out.println("手机上没有 APK 证书条目");
+            return;
+        }
+        System.out.println("id\tlabel\talg\tsubject\tsha256\tcerts");
+        for (byte[] entry : entries) {
+            Map<Integer, List<byte[]>> m = KsvProto.parseFields(entry);
+            String id = fieldStr(m, KsvProto.TAG_KEY);
+            String label = fieldStr(m, KsvProto.TAG_LABEL);
+            String alg = fieldStr(m, KsvProto.TAG_ALG);
+            List<byte[]> certs = m.get(KsvProto.TAG_CERT);
+            int count = certs == null ? 0 : certs.size();
+            String subject = "-";
+            String sha = "-";
+            if (certs != null && !certs.isEmpty()) {
+                try {
+                    X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509")
+                            .generateCertificate(new ByteArrayInputStream(certs.get(0)));
+                    subject = cert.getSubjectX500Principal().getName();
+                    sha = hex(java.security.MessageDigest.getInstance("SHA-256").digest(certs.get(0)));
+                } catch (Exception e) {
+                    subject = "(证书解析失败: " + e.getMessage() + ")";
+                }
+            }
+            System.out.println((id == null ? "" : id) + "\t" + (label == null ? "" : label)
+                    + "\t" + (alg == null ? "" : alg) + "\t" + subject + "\t" + sha + "\t" + count);
+        }
+    }
+
+    private static String fieldStr(Map<Integer, List<byte[]>> m, int tag) {
+        List<byte[]> v = m.get(tag);
+        if (v == null || v.isEmpty()) return null;
+        return new String(v.get(0), StandardCharsets.UTF_8);
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) sb.append(String.format("%02x", x & 0xff));
+        return sb.toString();
     }
 
     static Path createStagingFile(Path output) throws Exception {

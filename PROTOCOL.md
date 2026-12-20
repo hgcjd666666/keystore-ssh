@@ -73,11 +73,13 @@ value len 字节
 | `0x02` | SIGN | 请求 | `SCOPE`, `ALG`, `KEY` 或 `PUBBLOB`, `DATA`, 可选 `HOSTKEY` `SESSION_ID` `BIND_SIG` `TARGET` |
 | `0x03` | CERT | 请求 | `KEY` |
 | `0x04` | PING | 请求 | 空 |
+| `0x05` | LIST_APK | 请求 | 空 |
 | `0x10` | BYE | 请求 | 空，agent 收到直接关连接 |
 | `0x80` | SIGN_OK | 响应 | `SIG` |
 | `0x81` | CERT_OK | 响应 | `CERT` × N |
 | `0x82` | PING_OK | 响应 | `CLIENT` |
 | `0x83` | HELLO_OK | 响应 | `CLIENT`, `SCOPE`, 可选 `MSG` |
+| `0x85` | LIST_APK_OK | 响应 | `APK_ENTRY` × N |
 | `0xFF` | ERR | 响应 | `MSG`，可选 `REASON` |
 
 请求-响应严格配对：一帧请求对应一帧响应，响应 opcode 必须是上表配对的类型。
@@ -107,7 +109,7 @@ value len 字节
 | 值 | 名 | 类型 | 出现处 |
 |---|---|---|---|
 | `0x01` | ALG | utf8，JCA 算法名 | SIGN |
-| `0x02` | KEY | utf8，条目 id 或 label（id 优先） | SIGN（APK）、CERT |
+| `0x02` | KEY | utf8，条目 id 或 label（id 优先） | SIGN（APK）、CERT、LIST_APK（id） |
 | `0x03` | DATA | raw | SIGN |
 | `0x04` | SIG | raw | SIGN_OK |
 | `0x05` | SCOPE | u8 位图 | HELLO、SIGN |
@@ -121,6 +123,8 @@ value len 字节
 | `0x0D` | CLIENT | utf8 | HELLO、PING_OK、HELLO_OK |
 | `0x0E` | REASON | u8 | ERR，细分原因（v1 未使用） |
 | `0x10` | PUBBLOB | raw，SSH 公钥 blob | SIGN（SSH） |
+| `0x11` | APK_ENTRY | 嵌套 TLV，可重复 | LIST_APK_OK；内层含 `KEY`(id)、`LABEL`、`ALG`、`CERT`×N |
+| `0x12` | LABEL | utf8，条目展示名 | LIST_APK（APK_ENTRY 内层） |
 
 SCOPE 位图：bit0 = SSH，bit1 = APK。
 
@@ -157,7 +161,24 @@ agent → PC : CERT_OK rid=2 { CERT × N }
 
 证书查询不碰私钥、不弹指纹。
 
-### 7.3 SSH 签名
+### 7.3 APK 证书列表
+
+```
+PC → agent : LIST_APK rid=3 {}          // 请求为空
+agent      : 读 keys.xml 的 entry_<id> 公开字段（id/type/label/sigAlg/cert）→ 过滤 type=="apk"
+agent → PC : LIST_APK_OK rid=3 { APK_ENTRY × N }
+             // 每个 APK_ENTRY 是嵌套 TLV：
+             //   KEY   = 条目 id（utf8）
+             //   LABEL = 条目展示名（utf8，可缺省）
+             //   ALG   = 签名算法（utf8，可缺省）
+             //   CERT  = 证书链，每张证书 DER 原始字节（可重复，按链顺序）
+```
+
+这一请求由 agent 直接回答，不转发 App、不经过 TEE、不弹指纹。agent 只读公开条目
+目录（与 SSH identities 共用同一份 keys.xml 解析），不维护第二份索引。没有条目时
+返回空 payload 的 `LIST_APK_OK`。旧版 agent 回 `ERR / EOPNOTSUPP`，客户端提示升级。
+
+### 7.4 SSH 签名
 
 SSH agent 协议（OpenSSH 标准）原样保留：
 
@@ -168,7 +189,7 @@ SSH agent 协议（OpenSSH 标准）原样保留：
   `HOSTKEY` `SESSION_ID` `BIND_SIG`，拿到 `SIG` 后包成
   `SSH2_AGENT_SIGN_RESPONSE` 回给 SSH 客户端
 
-### 7.4 探活
+### 7.5 探活
 
 `PING` → `PING_OK`（`CLIENT` 填 agent 版本串），不拉 App，不弹指纹。
 

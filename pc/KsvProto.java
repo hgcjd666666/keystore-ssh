@@ -41,11 +41,13 @@ public final class KsvProto {
     public static final int OP_SIGN = 0x02;
     public static final int OP_CERT = 0x03;
     public static final int OP_PING = 0x04;
+    public static final int OP_LIST_APK = 0x05;
     public static final int OP_BYE = 0x10;
     public static final int OP_SIGN_OK = 0x80;
     public static final int OP_CERT_OK = 0x81;
     public static final int OP_PING_OK = 0x82;
     public static final int OP_HELLO_OK = 0x83;
+    public static final int OP_LIST_APK_OK = 0x85;
     public static final int OP_ERR = 0xFF;
 
     // ---- status
@@ -79,6 +81,9 @@ public final class KsvProto {
     public static final int TAG_CLIENT = 0x0D;
     public static final int TAG_REASON = 0x0E;
     public static final int TAG_PUBBLOB = 0x10;
+    /** 一个 APK 证书条目；值是嵌套的 TLV（KEY=id、LABEL、ALG、CERT×N） */
+    public static final int TAG_APK_ENTRY = 0x11;
+    public static final int TAG_LABEL = 0x12;
 
     // ---- SCOPE 位图
     public static final int SCOPE_SSH = 0x01;
@@ -239,14 +244,21 @@ public final class KsvProto {
             case OP_SIGN: return "SIGN";
             case OP_CERT: return "CERT";
             case OP_PING: return "PING";
+            case OP_LIST_APK: return "LIST_APK";
             case OP_BYE: return "BYE";
             case OP_SIGN_OK: return "SIGN_OK";
             case OP_CERT_OK: return "CERT_OK";
             case OP_PING_OK: return "PING_OK";
             case OP_HELLO_OK: return "HELLO_OK";
+            case OP_LIST_APK_OK: return "LIST_APK_OK";
             case OP_ERR: return "ERR";
             default: return "OP?" + o;
         }
+    }
+
+    /** 解析一段 TLV 载荷（用于 APK_ENTRY 这类嵌套 TLV），返回按 tag 分组的字段。 */
+    public static Map<Integer, List<byte[]>> parseFields(byte[] payload) {
+        return parseTlv(payload, 0, payload.length);
     }
 
     private static byte[] readN(InputStream in, int n) throws IOException {

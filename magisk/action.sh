@@ -4,7 +4,6 @@
 MODDIR="${MODDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)}"
 BIN="$MODDIR/bin/ksv-agent"
 PIDFILE="$MODDIR/ksv-agent.pid"
-LOCKFILE="$MODDIR/action.lock"
 SOCK="/tmp/ksv-agent.sock"
 LOG="/tmp/ksv-agent.log"
 
@@ -13,9 +12,9 @@ if [ -z "$MODDIR" ] || [ ! -x "$BIN" ]; then
     exit 1
 fi
 
-# Keep the lock inode permanently. The background agent must not inherit fd 9.
-exec 9>"$LOCKFILE" || { echo "无法打开 Action 锁文件"; exit 1; }
-flock -x -n 9 || { echo "另一个 Action 正在运行"; exit 1; }
+# 不需要额外锁：Action 只是短暂的人工开关，ksv-agent 自身有单实例锁，
+# pidfile + pid_is_ours 也会复核进程。Android 的 sh 对高位 fd 重定向支持不一致，
+# 用 flock 9 容易报 Bad file descriptor。
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -40,7 +39,7 @@ start_agent() {
         return 0
     fi
     rm -f "$PIDFILE" 2>/dev/null
-    nohup "$BIN" -s "$SOCK" -l "$LOG" --lock 9>&- </dev/null >/dev/null 2>&1 &
+    nohup "$BIN" -s "$SOCK" -l "$LOG" --lock </dev/null >/dev/null 2>&1 &
     AGENT_PID=$!
     tmp="$PIDFILE.tmp.$$"
     umask 077

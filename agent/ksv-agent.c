@@ -71,11 +71,13 @@
 #define KSV_OP_SIGN      0x02
 #define KSV_OP_CERT      0x03
 #define KSV_OP_PING      0x04
+#define KSV_OP_LIST_APK  0x05
 #define KSV_OP_BYE       0x10
 #define KSV_OP_SIGN_OK   0x80
 #define KSV_OP_CERT_OK   0x81
 #define KSV_OP_PING_OK   0x82
 #define KSV_OP_HELLO_OK  0x83
+#define KSV_OP_LIST_APK_OK 0x85
 #define KSV_OP_ERR       0xFF
 
 #define KSV_OK           0x00
@@ -106,6 +108,8 @@
 #define KSV_TAG_CLIENT     0x0D
 #define KSV_TAG_REASON     0x0E
 #define KSV_TAG_PUBBLOB    0x10
+#define KSV_TAG_APK_ENTRY  0x11
+#define KSV_TAG_LABEL      0x12
 
 #define KSV_SCOPE_SSH    0x01
 #define KSV_SCOPE_APK    0x02
@@ -247,6 +251,19 @@ typedef struct {
     char *comment;
     char *pub;      // base64 公钥 blob
 } ksv_key_t;
+
+/*
+ * 公开条目目录（keys.xml 的只读视图）。SSH identities 和 APK 证书列表
+ * 都只从这里读取公开字段；私钥密文与 KEK 不进入这一层，也不经过 TEE/App。
+ */
+typedef struct {
+    char *id;
+    char *type;
+    char *label;
+    char *alg;
+    char *pub;      // SSH：base64 公钥 blob
+    char *cert;     // APK：证书链，每行一张的 base64 DER
+} ksv_entry_t;
 
 /* Minimal parsers for SharedPreferences XML and JSON; no field-order searches. */
 static int text_utf8(char *out, size_t *n, unsigned cp) {
@@ -422,13 +439,25 @@ static int json_skip(const char **p, unsigned depth) {
     return 0;
 }
 
+/* 仅供 host 单元测试使用；生产二进制保留 ksv_key_t 给 SSH 层即可 */
+#ifdef KSV_AGENT_TEST
 static void free_pubkeys(ksv_key_t *keys, int n) {
     for (int i = 0; i < n; i++) { free(keys[i].comment); free(keys[i].pub); }
     free(keys);
 }
+#endif
 
-static int parse_entry_json(const char **p, ksv_key_t **keys, int *n) {
-    char *type = NULL, *label = NULL, *pub = NULL;
+static void free_entries(ksv_entry_t *entries, int n) {
+    if (!entries) return;
+    for (int i = 0; i < n; i++) {
+        free(entries[i].id); free(entries[i].type); free(entries[i].label);
+        free(entries[i].alg); free(entries[i].pub); free(entries[i].cert);
+    }
+    free(entries);
+}
+
+static int parse_entry_json(const char **p, ksv_entry_t **entries, int *n) {
+    char *id = NULL, *type = NULL, *label = NULL, *alg = NULL, *pub = NULL, *cert = NULL;
     json_ws(p);
     if (**p != '{') return -1;
     (*p)++; json_ws(p);
@@ -439,9 +468,12 @@ static int parse_entry_json(const char **p, ksv_key_t **keys, int *n) {
         json_ws(p);
         if (**p != ':') { free(key); goto bad; }
         (*p)++; json_ws(p);
-        char **field = !strcmp(key, "type") ? &type :
+        char **field = !strcmp(key, "id") ? &id :
+                       !strcmp(key, "type") ? &type :
                        !strcmp(key, "label") ? &label :
-                       !strcmp(key, "pubBlob") ? &pub : NULL;
+                       !strcmp(key, "sigAlg") ? &alg :
+                       !strcmp(key, "pubBlob") ? &pub :
+                       !strcmp(key, "cert") ? &cert : NULL;
         free(key);
         if (field) {
             if (**p != '"') goto bad;
@@ -455,18 +487,16 @@ static int parse_entry_json(const char **p, ksv_key_t **keys, int *n) {
         (*p)++; json_ws(p);
     }
     (*p)++;
-    if (type && !strcmp(type, "ssh") && pub && *pub) {
-        if (!label && !(label = strdup(""))) goto bad;
-        ksv_key_t *grown = realloc(*keys, ((size_t) *n + 1) * sizeof **keys);
-        if (!grown) goto bad;
-        *keys = grown;
-        (*keys)[*n] = (ksv_key_t) {.comment = label, .pub = pub};
-        (*n)++; label = pub = NULL;
-    }
-    free(type); free(label); free(pub);
+    ksv_entry_t *grown = realloc(*entries, ((size_t) *n + 1) * sizeof **entries);
+    if (!grown) goto bad;
+    *entries = grown;
+    (*entries)[*n] = (ksv_entry_t) {
+        .id = id, .type = type, .label = label, .alg = alg, .pub = pub, .cert = cert
+    };
+    (*n)++;
     return 0;
 bad:
-    free(type); free(label); free(pub);
+    free(id); free(type); free(label); free(alg); free(pub); free(cert);
     return -1;
 }
 
@@ -501,8 +531,8 @@ bad:
     return NULL;
 }
 
-static int parse_prefs_pubkeys(const char *xml, ksv_key_t **out) {
-    ksv_key_t *keys = NULL;
+static int parse_prefs_entries(const char *xml, ksv_entry_t **out) {
+    ksv_entry_t *entries = NULL;
     int n = 0, migrated = 0;
     const char *p = xml;
     *out = NULL;
@@ -540,26 +570,86 @@ static int parse_prefs_pubkeys(const char *xml, ksv_key_t **out) {
         if (!value) { free(name); goto bad; }
         if (!strncmp(name, "entry_", 6)) {
             const char *j = value;
-            int rc = parse_entry_json(&j, &keys, &n);
+            int before = n;
+            int rc = parse_entry_json(&j, &entries, &n);
             json_ws(&j);
             if (rc != 0 || *j) { free(name); free(value); goto bad; }
+            if (n > before && (!entries[n - 1].id || !*entries[n - 1].id)) {
+                free(entries[n - 1].id);
+                entries[n - 1].id = strdup(name + 6);
+                if (!entries[n - 1].id) { free(name); free(value); goto bad; }
+            }
         }
         free(name); free(value);
         p = close + 9;
     }
     /* Only committed v2 storage is authoritative; old data is never returned. */
-    if (!migrated) { free_pubkeys(keys, n); keys = NULL; n = 0; }
-    *out = keys;
+    if (!migrated) { free_entries(entries, n); entries = NULL; n = 0; }
+    *out = entries;
     return n;
 bad:
-    free_pubkeys(keys, n);
+    free_entries(entries, n);
     return -1;
+}
+
+/* SSH identities 层：只从公开目录里取 type=="ssh" 且有公钥的条目 */
+static int parse_prefs_pubkeys(const char *xml, ksv_key_t **out) {
+    *out = NULL;
+    ksv_entry_t *entries = NULL;
+    int n = parse_prefs_entries(xml, &entries);
+    if (n <= 0) return n;
+    ksv_key_t *keys = calloc((size_t) n, sizeof *keys);
+    if (!keys) { free_entries(entries, n); return -1; }
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        ksv_entry_t *e = &entries[i];
+        if (e->type && !strcmp(e->type, "ssh") && e->pub && *e->pub) {
+            keys[k].comment = e->label ? e->label : strdup("");
+            if (!keys[k].comment) {
+                for (int j = 0; j < k; j++) { free(keys[j].comment); free(keys[j].pub); }
+                free(keys);
+                free_entries(entries, n);
+                return -1;
+            }
+            if (e->label) e->label = NULL;
+            keys[k].pub = e->pub;
+            e->pub = NULL;
+            k++;
+        }
+    }
+    free_entries(entries, n);
+    if (k == 0) { free(keys); keys = NULL; }
+    else if (k < n) {
+        ksv_key_t *shrunk = realloc(keys, (size_t) k * sizeof *keys);
+        if (shrunk) keys = shrunk;
+    }
+    *out = keys;
+    return k;
+}
+
+static const char *prefs_path(void) {
+#ifdef KSV_AGENT_TEST
+    const char *p = getenv("KSV_TEST_PREFS");
+    return (p && *p) ? p : PREFS_PATH;
+#else
+    return PREFS_PATH;
+#endif
+}
+
+static int load_entries(ksv_entry_t **out) {
+    *out = NULL;
+    char *xml = read_file(prefs_path());
+    if (!xml) { klog("读不到 %s", prefs_path()); return 0; }
+    int n = parse_prefs_entries(xml, out);
+    free(xml);
+    if (n < 0) { klog("prefs 条目数据格式错误"); return 0; }
+    return n;
 }
 
 static int load_pubkeys(ksv_key_t **out) {
     *out = NULL;
-    char *xml = read_file(PREFS_PATH);
-    if (!xml) { klog("读不到 %s", PREFS_PATH); return 0; }
+    char *xml = read_file(prefs_path());
+    if (!xml) { klog("读不到 %s", prefs_path()); return 0; }
     int n = parse_prefs_pubkeys(xml, out);
     free(xml);
     if (n < 0) { klog("prefs 公钥数据格式错误"); return 0; }
@@ -1307,6 +1397,75 @@ static void ksv_do_cert(int fd, const ksv_frame_t *f, const buf_t *pl, const cha
     free(rpl.p);
 }
 
+/** 列出 APK 证书目录：只读 keys.xml 公开字段，不经过 App/TEE，不弹指纹。 */
+static void ksv_do_list_apk(int fd, const ksv_frame_t *f) {
+    if (f->status != KSV_OK) {
+        ksv_reply_err(fd, f->request_id, KSV_EBADREQ, "请求帧 status 必须为 0");
+        return;
+    }
+    ksv_entry_t *entries = NULL;
+    int n = load_entries(&entries);
+    buf_t out;
+    buf_init(&out);
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        ksv_entry_t *e = &entries[i];
+        if (!e->type || strcmp(e->type, "apk")) continue;
+        buf_t ent;
+        buf_init(&ent);
+        if (e->id && *e->id) tlv_put_str(&ent, KSV_TAG_KEY, e->id);
+        if (e->label) tlv_put_str(&ent, KSV_TAG_LABEL, e->label);
+        if (e->alg && *e->alg) tlv_put_str(&ent, KSV_TAG_ALG, e->alg);
+        int certs = 0;
+        const char *p = e->cert ? e->cert : "";
+        while (*p && certs < KSV_MAX_TLV - 4) {
+            const char *nl = strchr(p, '\n');
+            size_t l = nl ? (size_t) (nl - p) : strlen(p);
+            while (l > 0 && (p[l - 1] == '\r' || p[l - 1] == ' ' || p[l - 1] == '\t')) l--;
+            if (l > 0) {
+                char *line = malloc(l + 1);
+                if (!line) goto oom;
+                memcpy(line, p, l); line[l] = 0;
+                size_t dlen = 0;
+                unsigned char *der = b64_decode(line, &dlen);
+                free(line);
+                if (!der) goto oom;
+                if (dlen > KSV_MAX_CERT) {
+                    free(der);
+                    free(ent.p); free(out.p); free_entries(entries, n);
+                    ksv_reply_err(fd, f->request_id, KSV_ETOOBIG, "证书过大");
+                    return;
+                }
+                if (dlen > 0) {
+                    tlv_put(&ent, KSV_TAG_CERT, der, dlen);
+                    certs++;
+                }
+                free(der);
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        if (count >= KSV_MAX_TLV || out.len + 3 + ent.len > KSV_MAX_PAYLOAD) {
+            free(ent.p); free(out.p); free_entries(entries, n);
+            ksv_reply_err(fd, f->request_id, KSV_ETOOBIG, "APK 证书列表过大");
+            return;
+        }
+        tlv_put(&out, KSV_TAG_APK_ENTRY, ent.p, ent.len);
+        free(ent.p);
+        count++;
+        klog("APK 列表条目: id=%s label=%s certs=%d",
+             e->id ? e->id : "", e->label ? e->label : "", certs);
+    }
+    free_entries(entries, n);
+    ksv_write_frame(fd, KSV_OP_LIST_APK_OK, KSV_OK, f->request_id, out.p, out.len);
+    free(out.p);
+    return;
+oom:
+    free_entries(entries, n);
+    free(out.p);
+    ksv_reply_err(fd, f->request_id, KSV_EINTERNAL, "内存不足");
+}
+
 /** KSV 帧通道主循环：HELLO/PING 自己回，SIGN/CERT 转给 App */
 static void handle_ksv_conn(int fd, const char *peer_ip, const unsigned char *first4) {
     const unsigned char *magic = first4;
@@ -1342,6 +1501,9 @@ static void handle_ksv_conn(int fd, const char *peer_ip, const unsigned char *fi
                 break;
             case KSV_OP_CERT:
                 ksv_do_cert(fd, &f, &pl, peer_ip);
+                break;
+            case KSV_OP_LIST_APK:
+                ksv_do_list_apk(fd, &f);
                 break;
             case KSV_OP_BYE:
                 free(pl.p);
